@@ -20,6 +20,7 @@ import glob
 import gzip
 import html
 import json
+import mmap
 import os
 import re
 import select
@@ -456,8 +457,9 @@ class DashboardState:
         self.ram_total_mb = 231
         self.zram_used_mb = 0
         self.zram_total_mb = 80
-        self.battery_mv = 3850
-        self.battery_pct = 60
+        self.battery_mv = 0
+        self.battery_pct = 0
+        self.ac_online = False
         self.uptime_str = "---"
 
         # LAN Hosts
@@ -606,9 +608,114 @@ def switch_to_terminal():
 # Background Monitoring Loops
 # ---------------------------------------------------------------------------
 
+def _read_vt1609_battery_hw():
+    """Read VIA VT1609 SAR-ADC battery voltage and DC-IN GPIO once via /dev/mem.
+    Factory calibration from backup_wm8650/uboot_env.txt (wmt.io.bat / wmt.gpi.bat):
+      - 0%  = 0xB8B (2955) ~ 3.54 V
+      - 100%= 0xDB1 (3505) ~ 4.20 V
+      - DC-IN = GPIO Bank 0 Pin 17 (0x00020000, active-LOW)
+    """
+    fd = None
+    gpio = pmc = spi = None
+    try:
+        fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+        gpio = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0xD8110000)
+        pmc  = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0xD8130000)
+        spi  = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0xD8240000)
+
+        def r32(mm, off):
+            return struct.unpack("<I", mm[off : off + 4])[0]
+
+        def w32(mm, off, val):
+            mm[off : off + 4] = struct.pack("<I", val)
+
+        # Enable GPIO/SPI0/AHB1 clocks & SPI0 pinmux
+        w32(pmc, 0x250, r32(pmc, 0x250) | (1 << 11) | (1 << 12) | (1 << 15))
+        w32(gpio, 0x48, r32(gpio, 0x48) & ~(0x0F << 24))
+        w32(gpio, 0x488, r32(gpio, 0x488) | (0x0F << 24))
+        w32(gpio, 0x4C8, r32(gpio, 0x4C8) | (0x0F << 24))
+
+        def reset_spi_fifo():
+            w32(spi, 0x00, r32(spi, 0x00) | (1 << 16) | (1 << 17))
+            t = 10000
+            while (r32(spi, 0x04) & (1 << 7)) and t > 0:
+                t -= 1
+
+        # Wait briefly if SPI0 is momentarily busy (e.g. wm8650-beep running)
+        w32(spi, 0x00, (30 << 21) | (1 << 2) | (1 << 1))
+        w32(spi, 0x04, 0xFFFFFFFF)
+        w32(spi, 0x08, 0x24)
+        w32(spi, 0x0C, 0x20)
+
+        def spi_write_reg(reg, val):
+            reset_spi_fifo()
+            spi[0x10] = (reg & 0x7F) | 0x80
+            spi[0x10] = (reg >> 7) & 0x01
+            spi[0x10] = val & 0xFF
+            w32(spi, 0x00, r32(spi, 0x00) | (1 << 5))
+            t = 20000
+            while (r32(spi, 0x04) & (1 << 7)) and t > 0:
+                t -= 1
+            w32(spi, 0x00, r32(spi, 0x00) & ~(1 << 5))
+            _ = spi[0x30]; _ = spi[0x30]; _ = spi[0x30]
+
+        def spi_read_reg(reg):
+            reset_spi_fifo()
+            spi[0x10] = (reg & 0x7F)
+            spi[0x10] = (reg >> 7) & 0x01
+            spi[0x10] = 0x00
+            spi[0x10] = 0x00
+            spi[0x10] = 0x00
+            w32(spi, 0x00, r32(spi, 0x00) | (1 << 5))
+            t = 20000
+            while (r32(spi, 0x04) & (1 << 7)) and t > 0:
+                t -= 1
+            w32(spi, 0x00, r32(spi, 0x00) & ~(1 << 5))
+            _ = spi[0x30]; _ = spi[0x30]; _ = spi[0x30]; _ = spi[0x30]
+            return spi[0x30]
+
+        spi_write_reg(0xC0, 0x08)
+        spi_write_reg(0xC1, 0x00)
+        spi_write_reg(0xC6, 0x00)
+        spi_write_reg(0xC7, 0x01)
+        spi_write_reg(0xCA, spi_read_reg(0xCA) | 0x01)
+        spi_write_reg(0xC1, 0x10)
+        time.sleep(0.018)
+        bl = spi_read_reg(0xCE)
+        bh = spi_read_reg(0xCF)
+        raw_adc = ((bh & 0x0F) << 8) | bl
+        ac_online = ((r32(gpio, 0x00) & (1 << 17)) == 0)
+
+        if 1500 <= raw_adc <= 4095:
+            mv = int(raw_adc * 4200 / 3505)
+            pct = max(0, min(100, int((raw_adc - 2955) * 100 / (3505 - 2955))))
+            try:
+                with open(BATTERY_FILE, "w") as bf:
+                    bf.write(f"{mv} {pct} {1 if ac_online else 0}\n")
+            except Exception:
+                pass
+            return mv, pct, ac_online
+    except Exception:
+        pass
+    finally:
+        for m in (spi, pmc, gpio):
+            if m is not None:
+                try:
+                    m.close()
+                except Exception:
+                    pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+    return None
+
+
 def monitor_ping_and_system_loop():
     prev_cpu_total = 0
     prev_cpu_idle = 0
+    last_hw_bat_read = 0.0
     while True:
         try:
             # 1. Gateway IP & Interface
@@ -756,13 +863,23 @@ def monitor_ping_and_system_loop():
             except Exception:
                 pass
 
+            now_hw = time.time()
+            if now_hw - last_hw_bat_read >= 30.0:
+                last_hw_bat_read = now_hw
+                bat_res = _read_vt1609_battery_hw()
+                if bat_res is not None:
+                    with STATE.lock:
+                        STATE.battery_mv, STATE.battery_pct, STATE.ac_online = bat_res
             try:
                 if os.path.exists(BATTERY_FILE):
                     with open(BATTERY_FILE, "r") as f:
                         parts = f.read().split()
                         if len(parts) >= 2:
-                            STATE.battery_mv = int(parts[0])
-                            STATE.battery_pct = int(parts[1])
+                            with STATE.lock:
+                                STATE.battery_mv = int(parts[0])
+                                STATE.battery_pct = int(parts[1])
+                                if len(parts) >= 3:
+                                    STATE.ac_online = (parts[2] == "1")
             except Exception:
                 pass
 
@@ -1511,12 +1628,17 @@ def render_tui_screen() -> str:
         # -------------------------------------------------------------------
         # Row 4: Telemetry bar (CPU, RAM, ZRAM, Bateria, Uptime)
         # -------------------------------------------------------------------
-        bat_str = f"{STATE.battery_mv} mV [{STATE.battery_pct}%]"
+        if STATE.battery_mv > 0:
+            ac_tag = f" {B_GRN}[AC]{RST}" if STATE.ac_online else ""
+            bat_col = B_RED if STATE.battery_pct < 15 and not STATE.ac_online else B_CYA
+            bat_str = f"{bat_col}{STATE.battery_mv} mV [{STATE.battery_pct}%]{RST}{ac_tag}"
+        else:
+            bat_str = f"{B_BLK}---{RST}"
         telemetry = (
             f"  CPU: {B_WHT}{STATE.cpu_load_pct:4.1f}%{RST} | "
             f"RAM: {B_WHT}{STATE.ram_used_mb}/{STATE.ram_total_mb} MB{RST} | "
             f"ZRAM: {B_WHT}{STATE.zram_used_mb}/{STATE.zram_total_mb} MB{RST} | "
-            f"Bateria: {B_CYA}{bat_str}{RST} | "
+            f"Bateria: {bat_str} | "
             f"Uptime: {B_WHT}{STATE.uptime_str}{RST}"
         )
         lines.append(telemetry)

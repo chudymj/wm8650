@@ -113,11 +113,11 @@ static void update_battery_file(volatile uint8_t *spi) {
     vt1603_write(spi, 0xC1, 0x02);
 
     int raw_bat = ((bh & 0x0F) << 8) | bl;
-    int mv = (raw_bat * 1047) / 1000;
-    if (mv < 3000 || mv > 4500) {
-        mv = 3850;
+    if (raw_bat < 1500 || raw_bat > 4095) {
+        return;
     }
-    int pct = (mv - 3500) * 100 / (4150 - 3500);
+    int mv = (raw_bat * 4200) / 3505;
+    int pct = (raw_bat - 2955) * 100 / (3505 - 2955);
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
 

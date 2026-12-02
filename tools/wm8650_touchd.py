@@ -113,9 +113,9 @@ def main():
             bh = spi_read_reg(0xCF)
             spi_write_reg(0xC1, 0x02)  # Restore TS mode
             raw_adc = ((bh & 0x0F) << 8) | bl
-            mv = int(raw_adc * 1047 / 1000)
-            if 3000 <= mv <= 4500:
-                pct = max(0, min(100, int((mv - 3500) * 100 / (4150 - 3500))))
+            if 1500 <= raw_adc <= 4095:
+                mv = int(raw_adc * 4200 / 3505)
+                pct = max(0, min(100, int((raw_adc - 2955) * 100 / (3505 - 2955))))
                 return mv, pct
         except Exception:
             pass
