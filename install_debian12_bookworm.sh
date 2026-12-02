@@ -138,7 +138,7 @@ apt-get install -y --no-install-recommends \
     udev procps kmod net-tools iproute2 iputils-ping wireless-tools wpasupplicant iw whiptail \
     nano curl wget ca-certificates openssh-server locales tzdata htop sudo rfkill \
     firmware-misc-nonfree wireless-regdb \
-    python3-minimal python3-pil fonts-dejavu-core kbd
+    python3-minimal kbd
 apt-get clean
 "
 
@@ -233,6 +233,7 @@ fi
 if [ -f "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" ]; then
     mkdir -p "$MNT_ROOT/etc/wm8650-soc"
     cp "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" "$MNT_ROOT/etc/wm8650-soc/oui.tsv.gz"
+    gzip -dc "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" > "$MNT_ROOT/etc/wm8650-soc/oui.tsv"
 fi
 chmod 755 "$MNT_ROOT/usr/local/bin/"* 2>/dev/null || true
 

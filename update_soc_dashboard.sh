@@ -72,12 +72,14 @@ if [[ "$TARGET" == /dev/* ]]; then
     mkdir -p "$MNT_ROOT/usr/local/bin" "$MNT_ROOT/usr/local/lib" "$MNT_ROOT/etc/wm8650-soc" "$MNT_ROOT/etc/sysctl.d"
     cp -v "$SCRIPT_DIR/tools/wm8650_wifi_on" "$MNT_ROOT/usr/local/bin/wifi-power-on"
     cp -v "$SCRIPT_DIR/tools/wm8650_beep" "$MNT_ROOT/usr/local/bin/wm8650-beep"
-    cp -v "$SCRIPT_DIR/tools/wm8650_touchd" "$MNT_ROOT/usr/local/bin/wm8650-touchd"
     cp -v "$SCRIPT_DIR/tools/wifi-menu" "$MNT_ROOT/usr/local/bin/wifi-menu"
     cp -v "$SCRIPT_DIR/tools/soc" "$MNT_ROOT/usr/local/bin/soc"
     cp -v "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" "$MNT_ROOT/usr/local/bin/wm8650-soc-dashboard"
-    cp -v "$SCRIPT_DIR/tools/libwm8650_rgb565.so" "$MNT_ROOT/usr/local/lib/libwm8650_rgb565.so"
-    chmod 755 "$MNT_ROOT/usr/local/bin/"* "$MNT_ROOT/usr/local/lib/libwm8650_rgb565.so"
+    if [ -f "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" ]; then
+        cp -v "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" "$MNT_ROOT/etc/wm8650-soc/oui.tsv.gz"
+        gzip -dc "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" > "$MNT_ROOT/etc/wm8650-soc/oui.tsv"
+    fi
+    chmod 755 "$MNT_ROOT/usr/local/bin/"*
     echo "kernel.printk = 1 4 1 7" > "$MNT_ROOT/etc/sysctl.d/99-silent-console.conf"
 
     cp -v "$SCRIPT_DIR/soc_dashboard/wm8650-soc.init" "$MNT_ROOT/etc/init.d/wm8650-soc"
@@ -93,7 +95,7 @@ if [[ "$TARGET" == /dev/* ]]; then
 
 EOF
 
-    echo "[4/4] Sprawdzanie pakietów Python/Pillow/kbd wewnątrz chroot i aktywacja usługi..."
+    echo "[4/4] Sprawdzanie pakietów Python/kbd wewnątrz chroot i aktywacja usługi..."
     [ -f /usr/bin/qemu-arm-static ] && cp /usr/bin/qemu-arm-static "$MNT_ROOT/usr/bin/"
     cp /etc/resolv.conf "$MNT_ROOT/etc/resolv.conf" 2>/dev/null || true
     mount -t proc proc "$MNT_ROOT/proc"
@@ -104,9 +106,9 @@ EOF
     chroot "$MNT_ROOT" bash -c "
         export DEBIAN_FRONTEND=noninteractive
         dpkg --configure -a 2>/dev/null || true
-        if ! dpkg -s python3-pil fonts-dejavu-core kbd iputils-ping >/dev/null 2>&1; then
+        if ! dpkg -s python3-minimal kbd iputils-ping >/dev/null 2>&1; then
             apt-get update
-            apt-get install -y --no-install-recommends python3-minimal python3-pil fonts-dejavu-core kbd iputils-ping
+            apt-get install -y --no-install-recommends python3-minimal kbd iputils-ping
             apt-get clean
         fi
         update-rc.d wm8650-soc defaults 99
@@ -136,12 +138,11 @@ SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
 echo "[2/4] Przesyłanie plików przez SCP do $SSH_TARGET:/tmp/..."
 scp $SSH_OPTS "$SCRIPT_DIR/tools/wm8650_wifi_on" \
     "$SCRIPT_DIR/tools/wm8650_beep" \
-    "$SCRIPT_DIR/tools/wm8650_touchd" \
     "$SCRIPT_DIR/tools/wifi-menu" \
     "$SCRIPT_DIR/tools/soc" \
     "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" \
     "$SCRIPT_DIR/soc_dashboard/wm8650-soc.init" \
-    "$SCRIPT_DIR/tools/libwm8650_rgb565.so" \
+    "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" \
     "$SSH_TARGET:/tmp/"
 
 echo "[3/4] Instalacja plików i zależności na tablecie..."
@@ -151,26 +152,25 @@ ssh $SSH_OPTS "$SSH_TARGET" "sh -e -c '
     else
         SUDO=\"\"
     fi
-    \$SUDO mkdir -p /usr/local/bin /usr/local/lib /etc/wm8650-soc /etc/sysctl.d
+    \$SUDO mkdir -p /usr/local/bin /etc/wm8650-soc /etc/sysctl.d
     \$SUDO mv /tmp/wm8650_wifi_on /usr/local/bin/wifi-power-on
     \$SUDO mv /tmp/wm8650_beep /usr/local/bin/wm8650-beep
-    \$SUDO mv /tmp/wm8650_touchd /usr/local/bin/wm8650-touchd
     \$SUDO mv /tmp/wifi-menu /usr/local/bin/wifi-menu
     \$SUDO mv /tmp/soc /usr/local/bin/soc
     \$SUDO mv /tmp/wm8650_soc_dashboard.py /usr/local/bin/wm8650-soc-dashboard
-    \$SUDO mv /tmp/libwm8650_rgb565.so /usr/local/lib/libwm8650_rgb565.so
-    \$SUDO chmod 755 /usr/local/bin/wifi-power-on /usr/local/bin/wm8650-beep /usr/local/bin/wm8650-touchd /usr/local/bin/wifi-menu /usr/local/bin/soc /usr/local/bin/wm8650-soc-dashboard /usr/local/lib/libwm8650_rgb565.so
-    \$SUDO ldconfig
+    \$SUDO chmod 755 /usr/local/bin/wifi-power-on /usr/local/bin/wm8650-beep /usr/local/bin/wifi-menu /usr/local/bin/soc /usr/local/bin/wm8650-soc-dashboard
+    \$SUDO mv /tmp/oui.tsv.gz /etc/wm8650-soc/oui.tsv.gz
+    \$SUDO sh -c \"gzip -dc /etc/wm8650-soc/oui.tsv.gz > /etc/wm8650-soc/oui.tsv\"
 
     \$SUDO mv /tmp/wm8650-soc.init /etc/init.d/wm8650-soc
     \$SUDO chmod 755 /etc/init.d/wm8650-soc
     echo \"kernel.printk = 1 4 1 7\" | \$SUDO tee /etc/sysctl.d/99-silent-console.conf >/dev/null
     \$SUDO sysctl -w kernel.printk=\"1 4 1 7\" >/dev/null 2>&1 || true
 
-    if ! dpkg -s python3-pil fonts-dejavu-core kbd iputils-ping >/dev/null 2>&1; then
+    if ! dpkg -s python3-minimal kbd iputils-ping >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
         \$SUDO apt-get update
-        \$SUDO apt-get install -y --no-install-recommends python3-minimal python3-pil fonts-dejavu-core kbd iputils-ping
+        \$SUDO apt-get install -y --no-install-recommends python3-minimal kbd iputils-ping
         \$SUDO apt-get clean
     fi
 

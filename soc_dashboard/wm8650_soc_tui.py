@@ -564,7 +564,7 @@ def trigger_beep(mode: str = "click"):
         pass
 
 
-def add_security_event(level: str, source: str, message: str, tab_targets=(3, 4)):
+def add_security_event(level: str, source: str, message: str, tab_targets=(3,)):
     now_str = datetime.datetime.now().strftime("%H:%M:%S")
     event = {
         "time": now_str,
@@ -935,7 +935,7 @@ def lan_and_arp_guard_loop():
                     "ALERT",
                     "ARP",
                     f"PODMIANA BRAMY! Oryginal: {spoof_alert[0]} -> Nowy: {spoof_alert[1]}",
-                    (2, 3, 4),
+                    (2, 3),
                 )
 
             # Reload aliases/known_hosts if modified on disk
@@ -1490,7 +1490,7 @@ def canary_honeypot_loop():
                         "ALERT",
                         "HONEYPOT",
                         f"Trafienie Canary Honeypot {port}/tcp z IP {client_ip}! {snippet}",
-                        (2, 3, 4),
+                        (2, 3),
                     )
                 except Exception:
                     pass
@@ -1567,6 +1567,12 @@ def render_tui_screen() -> str:
             "[4] ALARM LOG",
             "[5] KONSOLA >_",
         ]
+        short_names = [
+            "[1] PRZEGL.",
+            "[2] HOSTY",
+            "[3] IDS",
+            "[4] ALARMY",
+        ]
         tab_chunks = []
         for i, name in enumerate(tab_names):
             label = name
@@ -1574,11 +1580,11 @@ def render_tui_screen() -> str:
                 if unread_a[i] > 0 and i != active_tab:
                     bg = BB_RED if flash else BG_RED
                     fg = B_WHT + BOLD
-                    label = f"{name} (!!{unread_a[i]})"
+                    label = f"{short_names[i]} (!!{unread_a[i]})"
                 elif unread_w[i] > 0 and i != active_tab:
                     bg = BG_YEL
                     fg = FG_BLK + BOLD
-                    label = f"{name} (!{unread_w[i]})"
+                    label = f"{short_names[i]} (!{unread_w[i]})"
                 elif i == active_tab:
                     bg = BG_BLU
                     fg = B_WHT + BOLD
@@ -1589,7 +1595,7 @@ def render_tui_screen() -> str:
                 bg = BG_CYA
                 fg = FG_BLK + BOLD
 
-            padded = f" {label} ".center(20)
+            padded = f" {label[:18]} ".center(20)[:20]
             tab_chunks.append(f"{bg}{fg}{padded}{RST}")
 
         lines.append("".join(tab_chunks))
@@ -1600,9 +1606,9 @@ def render_tui_screen() -> str:
         lines.append(f"{B_BLK}" + ("-" * TERM_WIDTH) + f"{RST}")
 
         # Determine overall security status
-        total_alerts = sum(unread_a) + (1 if STATE.arp_spoof_detected or STATE.evil_twin_detected else 0)
+        total_alerts = sum(unread_a[:4]) + (1 if STATE.arp_spoof_detected or STATE.evil_twin_detected else 0)
         new_hosts_count = sum(1 for h in STATE.lan_hosts.values() if not h["known"])
-        total_warns = sum(unread_w) + new_hosts_count
+        total_warns = sum(unread_w[:4]) + new_hosts_count
 
         # -------------------------------------------------------------------
         # Row 3: Security Banner
@@ -1663,44 +1669,63 @@ def render_tui_screen() -> str:
             wan_avg = f"{sum(wan_lats)/len(wan_lats):.1f} ms" if wan_lats else "---"
             wan_max = f"{max(wan_lats):.1f} ms" if wan_lats else "---"
 
-            # Cards row 6-13 (Cols 1..48 and 51..98)
+            # Cards row 6-13 (2 cards x 48 chars = 99 cols max)
+            gw_hdr = f"+--- PING BRAMA ({STATE.gateway_ip}) "
+            gw_hdr = (gw_hdr + "-" * 47)[:47] + "+"
+            wan_hdr = "+--- PING INTERNET (1.1.1.1 / 8.8.8.8) "
+            wan_hdr = (wan_hdr + "-" * 47)[:47] + "+"
+            lines.append(f" {B_CYA}{gw_hdr}{RST}  {B_GRN}{wan_hdr}{RST}")
+
+            gw_r1 = f" Ost: {gw_last:<8} Min: {gw_min:<8} Avg: {gw_avg:<8}"
+            wan_r1 = f" Ost: {wan_last:<8} Min: {wan_min:<8} Avg: {wan_avg:<8}"
             lines.append(
-                f" {B_CYA}+--- PING BRAMA LAN ({STATE.gateway_ip}) ----------------+  "
-                f"{B_GRN}+--- PING INTERNET & DNS (1.1.1.1 / 8.8.8.8) -----+{RST}"
+                f" {B_CYA}|{RST}{gw_r1:<46}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST}{wan_r1:<46}{B_GRN}|{RST}"
+            )
+
+            gw_loss_col = B_YEL if STATE.gateway_loss_pct > 0 else B_GRN
+            wan_loss_col = B_YEL if STATE.wan_loss_pct > 0 else B_GRN
+            gw_l_s = f"{STATE.gateway_loss_pct}%"
+            wan_l_s = f"{STATE.wan_loss_pct}%"
+            dns_s = f"{STATE.dns_latency_ms} ms"
+            lines.append(
+                f" {B_CYA}|{RST} Maks:{B_WHT}{gw_max:<8}{RST} Loss:{gw_loss_col}{gw_l_s:<6}{RST} Stan: {B_GRN}{'OK':<13}{RST}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} Maks:{B_WHT}{wan_max:<8}{RST} Loss:{wan_loss_col}{wan_l_s:<6}{RST} DNS: {B_CYA}{dns_s:<14}{RST}{B_GRN}|{RST}"
+            )
+
+            gw_bars = "||||||||||||||||||" if STATE.gateway_loss_pct < 5 else "|||||||||         "
+            wan_bars = "||||||||||||||||||" if STATE.wan_loss_pct < 5 else "|||||||||         "
+            gw_q_txt = "100% (OK)" if STATE.gateway_loss_pct < 5 else "NIESTAB. "
+            wan_q_txt = "100% (OK)" if STATE.wan_loss_pct < 5 else "OFFLINE  "
+            lines.append(
+                f" {B_CYA}|{RST} Jakosc: [{B_GRN}{gw_bars}{RST}] {gw_q_txt:<16}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} WAN:    [{B_GRN}{wan_bars}{RST}] {wan_q_txt:<16}{B_GRN}|{RST}"
             )
             lines.append(
-                f" {B_CYA}|{RST} Ostatni: {B_WHT}{gw_last:<8}{RST} Min: {B_WHT}{gw_min:<8}{RST} Avg: {B_WHT}{gw_avg:<8}{RST} {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Ostatni: {B_WHT}{wan_last:<8}{RST} Min: {B_WHT}{wan_min:<8}{RST} Avg: {B_WHT}{wan_avg:<8}{RST} {B_GRN}|{RST}"
+                f" {B_CYA}|{RST} Brama MAC: {B_WHT}{STATE.gateway_mac:<19}{RST} (ARP OK)      {B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} Uslugi: Cloudflare 1.1.1.1 / Google [OK]     {B_GRN}|{RST}"
+            )
+            if STATE.wifi_ssid != "---":
+                if_info = f" {STATE.active_interface}: {STATE.local_ip} ({STATE.wifi_signal_dbm} dBm)"
+                wf_info = f" Wi-Fi: {STATE.wifi_ssid[:15]} ({STATE.wifi_quality_pct}%)"
+            else:
+                if_info = f" Interf: {STATE.active_interface} ({STATE.local_ip})"
+                wf_info = f" Wi-Fi: brak polaczenia (LAN eth0)"
+            lines.append(
+                f" {B_CYA}|{RST}{if_info[:46]:<46}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST}{wf_info[:46]:<46}{B_GRN}|{RST}"
             )
             lines.append(
-                f" {B_CYA}|{RST} Maks:    {B_WHT}{gw_max:<8}{RST} Loss: {B_YEL if STATE.gateway_loss_pct > 0 else B_GRN}{STATE.gateway_loss_pct}%{RST}     Stan: {B_GRN}OK{RST}      {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Maks:    {B_WHT}{wan_max:<8}{RST} Loss: {B_YEL if STATE.wan_loss_pct > 0 else B_GRN}{STATE.wan_loss_pct}%{RST}     DNS: {B_CYA}{STATE.dns_latency_ms} ms{RST} {B_GRN}|{RST}"
-            )
-            gw_bars = "||||||||||||||||||||" if STATE.gateway_loss_pct < 5 else "||||||||||          "
-            wan_bars = "||||||||||||||||||||" if STATE.wan_loss_pct < 5 else "||||||||||          "
-            lines.append(
-                f" {B_CYA}|{RST} Jakosc:  [{B_GRN}{gw_bars}{RST}] 100% (Stabilne)  {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} WAN:     [{B_GRN}{wan_bars}{RST}] 100% (Online)    {B_GRN}|{RST}"
-            )
-            lines.append(
-                f" {B_CYA}|{RST} Brama MAC: {B_WHT}{STATE.gateway_mac:<21}{RST} (Blokada ARP) {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Uslugi:  Cloudflare 1.1.1.1 [OK] | Google [OK]   {B_GRN}|{RST}"
-            )
-            lines.append(
-                f" {B_CYA}|{RST} Interf:  {STATE.active_interface} ({STATE.local_ip}) Sygnal: {STATE.wifi_signal_dbm} dBm ({STATE.wifi_quality_pct}%) {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Wi-Fi:   SSID: {STATE.wifi_ssid[:16]:<16} BSSID: {STATE.wifi_bssid[:12]} {B_GRN}|{RST}"
-            )
-            lines.append(
-                f" {B_CYA}+-------------------------------------------------+  "
-                f"{B_GRN}+-------------------------------------------------+{RST}"
+                f" {B_CYA}+----------------------------------------------+{RST}  "
+                f"{B_GRN}+----------------------------------------------+{RST}"
             )
             lines.append("")
 
             # Lower half: Quick status preview (Rows 15-27)
             lines.append(f" {B_WHT}{BOLD}PODSUMOWANIE CZUJNIKOW IDS I OSTATNIE ZDARZENIA:{RST}")
             lines.append(
-                f"   [Czujniki] Strażnik ARP: {B_GRN}AKTYWNY{RST} | "
-                f"Strażnik Wi-Fi: {B_GRN}AKTYWNY{RST} | "
+                f"   [Czujniki] Straznik ARP: {B_GRN}AKTYWNY{RST} | "
+                f"Straznik Wi-Fi: {B_GRN}AKTYWNY{RST} | "
                 f"Honeypot: {B_CYA}7 portow TCP nasluchuje{RST}"
             )
             lines.append(f"   [Hosty]    Wszystkich: {len(STATE.lan_hosts)} | Znanych: {len(STATE.known_macs)} | Niezatwierdzonych: {B_RED if new_hosts_count > 0 else B_GRN}{new_hosts_count}{RST}")
@@ -1777,33 +1802,35 @@ def render_tui_screen() -> str:
 
         elif active_tab == 2:
             # ================= TAB 3: CZUJNIKI IDS =================
-            lines.append(f" {B_WHT}{BOLD}STAN CZUJNIKOW IDS I PUŁAPKI SIECIOWE CANARY HONEYPOT{RST}")
+            lines.append(f" {B_WHT}{BOLD}STAN CZUJNIKOW IDS I PULAPKI SIECIOWE CANARY HONEYPOT{RST}")
             lines.append("")
             lines.append(
-                f" {B_CYA}+--- STRAZNIK ARP (Spoofing & MITM) --------------+  "
-                f"{B_GRN}+--- STRAZNIK WI-FI (Evil Twin & Deauth) ---------+{RST}"
+                f" {B_CYA}+--- STRAZNIK ARP (Spoofing & MITM) -----------+{RST}  "
+                f"{B_GRN}+--- STRAZNIK WI-FI (Evil Twin & Deauth) ------+{RST}"
             )
-            arp_st = f"{B_RED}ALARM: SPOOFING!{RST}" if STATE.arp_spoof_detected else f"{B_GRN}AKTYWNY - BRAK ZAGROZEN{RST}"
+            arp_txt = "ALARM: SPOOFING!" if STATE.arp_spoof_detected else "AKTYWNY (OK)"
+            arp_col = B_RED if STATE.arp_spoof_detected else B_GRN
+            sig_txt = f"{STATE.wifi_signal_dbm} dBm ({STATE.wifi_quality_pct}%)"
             lines.append(
-                f" {B_CYA}|{RST} Brama IP:     {STATE.gateway_ip:<24} {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Siec SSID:    {STATE.wifi_ssid:<24} {B_GRN}|{RST}"
-            )
-            lines.append(
-                f" {B_CYA}|{RST} Brama MAC:    {STATE.gateway_mac:<24} {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} BSSID:        {STATE.wifi_bssid:<24} {B_GRN}|{RST}"
+                f" {B_CYA}|{RST} Brama IP:     {STATE.gateway_ip:<31}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} Siec SSID:    {STATE.wifi_ssid[:30]:<31}{B_GRN}|{RST}"
             )
             lines.append(
-                f" {B_CYA}|{RST} Stan ochrony: {arp_st:<32} {B_CYA}|{RST}  "
-                f"{B_GRN}|{RST} Sygnal:       {STATE.wifi_signal_dbm} dBm ({STATE.wifi_quality_pct}%)               {B_GRN}|{RST}"
+                f" {B_CYA}|{RST} Brama MAC:    {STATE.gateway_mac:<31}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} BSSID:        {STATE.wifi_bssid[:30]:<31}{B_GRN}|{RST}"
             )
             lines.append(
-                f" {B_CYA}+-------------------------------------------------+  "
-                f"{B_GRN}+-------------------------------------------------+{RST}"
+                f" {B_CYA}|{RST} Stan ochrony: {arp_col}{arp_txt:<31}{RST}{B_CYA}|{RST}  "
+                f"{B_GRN}|{RST} Sygnal:       {sig_txt:<31}{B_GRN}|{RST}"
+            )
+            lines.append(
+                f" {B_CYA}+----------------------------------------------+{RST}  "
+                f"{B_GRN}+----------------------------------------------+{RST}"
             )
             lines.append("")
-            lines.append(f" {B_WHT}{BOLD}PUŁAPKI SIECIOWE CANARY HONEYPOT (PORTY NASŁUCHUJĄCE TCP):{RST}")
+            lines.append(f" {B_WHT}{BOLD}PULAPKI SIECIOWE CANARY HONEYPOT (PORTY NASLUCHUJACE TCP):{RST}")
             lines.append(
-                f" {B_BLU}{B_WHT}{BOLD} PORT     USŁUGA         STATUS       TRAFIENIA   OSTATNI INTRUZ (IP)   CZAS       SZCZEGÓŁY / BANNER   {RST}"
+                f" {B_BLU}{B_WHT}{BOLD} {'PORT':<7} {'USLUGA':<13} {'STATUS':<12} {'TRAF.':<7} {'OSTATNI INTRUZ':<17} {'CZAS':<10} {'SZCZEGOLY / BANNER':<25}{RST}"
             )
 
             HONEYPOT_DEF = [
@@ -1817,25 +1844,26 @@ def render_tui_screen() -> str:
             ]
             for port, srv in HONEYPOT_DEF:
                 hits = STATE.honeypot_hits[port]
-                last_ip = STATE.honeypot_last_ip.get(port, "---")
-                last_tm = STATE.honeypot_last_time.get(port, "---")
-                banner = STATE.honeypot_last_banner.get(port, "---")[:22]
+                last_ip = STATE.honeypot_last_ip.get(port, "---")[:17]
+                last_tm = STATE.honeypot_last_time.get(port, "---")[:10]
+                banner = STATE.honeypot_last_banner.get(port, "---")[:25]
 
                 st_col = B_RED if hits > 0 else B_GRN
-                st_txt = f"{st_col}{'[TRAFIONY!]' if hits > 0 else '[CZUWANIE]'}{RST}"
+                st_lbl = "[TRAFIONY!]" if hits > 0 else "[CZUWANIE]"
+                st_txt = f"{st_col}{st_lbl:<12}{RST}"
 
                 row_str = (
-                    f" {port:<8} {srv:<14} {st_txt}   "
-                    f"{hits:<11} {last_ip:<21} {last_tm:<10} "
-                    f"{banner:<22}"
+                    f"  {port:<7} {srv:<13} {st_txt} "
+                    f"{hits:<7} {last_ip:<17} {last_tm:<10} "
+                    f"{banner:<25}"
                 )
                 lines.append(row_str)
 
         elif active_tab == 3:
             # ================= TAB 4: ALARM LOG =================
-            lines.append(f" {B_WHT}{BOLD}DZIENNIK ZDARZEŃ BEZPIECZEŃSTWA (ALARM LOG & INCIDENTS){RST}")
+            lines.append(f" {B_WHT}{BOLD}DZIENNIK ZDARZEN BEZPIECZENSTWA (ALARM LOG & INCIDENTS){RST}")
             lines.append(
-                f" {B_BLU}{B_WHT}{BOLD} CZAS      POZIOM   ŹRÓDŁO     OPIS ZDARZENIA                                                        {RST}"
+                f" {B_BLU}{B_WHT}{BOLD} {'CZAS':<9} {'POZIOM':<8} {'ZRODLO':<10} {'OPIS ZDARZENIA':<67}{RST}"
             )
             ev_list = list(STATE.alarm_log)[:21]
             if not ev_list:
@@ -1844,11 +1872,12 @@ def render_tui_screen() -> str:
                 for ev in ev_list:
                     lvl = ev["level"]
                     col = B_RED if lvl == "ALERT" else (B_YEL if lvl == "WARN" else B_CYA)
+                    lvl_badge = f"[{lvl:<5}]"
                     lines.append(
-                        f" {B_WHT}{ev['time']}{RST}  "
-                        f"{col}[{lvl:5}]{RST}  "
-                        f"{B_WHT}{ev['source']:10}{RST} "
-                        f"{ev['msg'][:70]}"
+                        f"  {B_WHT}{ev['time']:<9}{RST} "
+                        f"{col}{lvl_badge:<8}{RST} "
+                        f"{B_WHT}{ev['source']:<10}{RST} "
+                        f"{ev['msg'][:67]}"
                     )
 
         # Pad lines up to row 27
@@ -1861,12 +1890,12 @@ def render_tui_screen() -> str:
         lines.append(f"{B_BLK}" + ("-" * TERM_WIDTH) + f"{RST}")
         mute_badge = f"{B_RED}[WYCISZONY]{RST}" if muted else f"{B_GRN}[AKTYWNY]{RST}"
         help_actions = (
-            f" {B_CYA}[1-5]{RST} Zakladki | "
-            f"{B_CYA}[A]{RST} Zatwierdz hosty | "
-            f"{B_CYA}[S]{RST} Skanuj LAN | "
-            f"{B_CYA}[C]{RST} Wycisz alarmy | "
+            f" {B_CYA}[1-5]{RST} Ekrany | "
+            f"{B_CYA}[A]{RST} Zatwierdz | "
+            f"{B_CYA}[S]{RST} Skanuj | "
+            f"{B_CYA}[C]{RST} Wycisz | "
             f"{B_CYA}[M]{RST} Dzwiek {mute_badge} | "
-            f"{B_CYA}[5/Q]{RST} Konsola tty1"
+            f"{B_CYA}[5/Q]{RST} Konsola"
         )
         lines.append(help_actions)
 
@@ -1895,7 +1924,7 @@ def _handle_key(c: str):
             STATE.unread_alert[idx] = 0
         trigger_beep("click")
         REDRAW_EVENT.set()
-    elif c in ("5", "t", "T"):
+    elif c in ("5", "t", "T", "q", "Q"):
         switch_to_terminal()
     elif c in ("\x1b", "x", "X"):  # ESC or X
         with STATE.lock:
@@ -2031,7 +2060,7 @@ def input_reader_loop():
                             if ev_type == 1 and ev_val == 1:  # EV_KEY Pressed
                                 if ev_code in (2, 3, 4, 5):  # Keys 1-4
                                     _handle_key(str(ev_code - 1))
-                                elif ev_code in (6, 20):  # Key 5 or T
+                                elif ev_code in (6, 20, 16):  # Key 5, T or Q
                                     _handle_key("5")
                                 elif ev_code in (1, 45):  # ESC or X
                                     _handle_key("\x1b")

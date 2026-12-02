@@ -527,3 +527,20 @@ Podczas szczegółowych testów laboratoryjnych na żywym sprzęcie ustalono:
    * Dotychczasowy dorobek trybu graficznego (zoptymalizowany pod fonty bitmapowe, karty pomiarów i obsługę evdev) zostaje zachowany na gałęzi `feature/soc-ids-dashboard` i wypchnięty do repozytorium GitHub.
    * Do dalszego rozwoju tworzona jest nowa dedykowana gałąź **`feature/tui-text-dashboard`**, w ramach której powstanie ultra-lekki dashboard tekstowy w konsoli linuksowej (`fbcon` na `tty3`), zużywający znikome ilości CPU (< 2-3%) i w 100% zachowujący wszystkie funkcje bezpieczeństwa (5 zakładek, detekcję LAN, ARP Guard, Canary Honeypot, Alarm Log).
 
+---
+
+## 10. Wdrożenie i Weryfikacja Wersji Tekstowej TUI (2026-11-15 / 2026-12-02)
+
+Na gałęzi `feature/tui-text-dashboard` zrealizowano i zweryfikowano sprzętowo kompletny tryb tekstowy (`soc_dashboard/wm8650_soc_tui.py`):
+1. **Renderer ANSI `fbcon` (100×30 na `tty3`):**
+   * Wyeliminowano `Pillow` i `FreeType` – klatki wysyłane są bezpośrednio do `/dev/tty3` bez znaku nowej linii w ostatnim wierszu (brak przewijania i brak mrugania ekranu).
+   * Usunięto zakleszczenie wielowątkowe przez zastosowanie `threading.RLock()` i wyprowadzenie logowania zdarzeń poza sekcję krytyczną pętli ARP.
+   * Zajętość RAM całego systemu z działającym dashboardem wynosi ~27–31 MB (z 231 MB).
+2. **Pełna baza OUI oraz wieloprotokołowe rozpoznawanie hostów LAN:**
+   * Dołączono bazę `soc_dashboard/oui.tsv.gz` (58 930 prefiksów IEEE/Wireshark) przeszukiwaną binarnie z dysku w czasie `< 2 ms` przy zerowym narzucie RAM.
+   * Dodano rozpoznawanie prywatnych/losowych adresów MAC (bit LAA) oraz kolumnę `NAZWA HOSTA`.
+   * Rozwiązano problem publicznego DNS (`1.1.1.2`) i pustych odpowiedzi `PTR` routera ZTE poprzez: `mDNS` multicast/unicast (`5353`), `NetBIOS` (`137`), `LLMNR` (`5355`), sondowanie banerów HTTP/SSH/IoT oraz **pasywny nasłuch broadcastów DHCP (`UDP 67`, Option 12 i Option 60)** zapisywany wraz z ręcznymi aliasami w `/etc/wm8650-soc/known_hosts.json`.
+3. **Kalibrowany odczyt baterii SAR-ADC oraz pomiar CPU:**
+   * Wbudowano cykliczny odczyt `VT1609` SAR-ADC co 30 s z fabryczną krzywą `wmt.io.bat` (`2955=0% .. 3505=100%`, `4200 mV`) i detekcją zasilacza `DC-IN` na `GPIO0 bit 17` (`[AC]`) – bez uruchamiania demona dotyku.
+   * Zastąpiono `/proc/loadavg` rzeczywistym pomiarem obciążenia CPU z `/proc/stat`.
+
