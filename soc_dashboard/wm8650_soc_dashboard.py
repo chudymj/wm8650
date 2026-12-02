@@ -467,6 +467,9 @@ class DashboardState:
         self.selected_host_mac = None
         self.host_names = {}
         self.host_hints = {}
+        self.host_aliases = {}
+        self.dhcp_names = {}
+        self.dhcp_vendors = {}
         self.last_arp_scan_time = 0.0
         self.force_subnet_sweep = False
 
@@ -485,21 +488,60 @@ class DashboardState:
 STATE = DashboardState()
 
 
-def load_known_hosts():
-    if os.path.exists(KNOWN_HOSTS_FILE):
-        try:
-            with open(KNOWN_HOSTS_FILE, "r") as f:
-                data = json.load(f)
-                STATE.known_macs = set(mac.lower() for mac in data.get("known_macs", []))
-        except Exception:
-            pass
+_KNOWN_HOSTS_MTIME = 0.0
+
+
+def load_known_hosts(force: bool = True):
+    global _KNOWN_HOSTS_MTIME
+    if not os.path.exists(KNOWN_HOSTS_FILE):
+        return
+    try:
+        mtime = os.path.getmtime(KNOWN_HOSTS_FILE)
+        if not force and mtime == _KNOWN_HOSTS_MTIME:
+            return
+        with open(KNOWN_HOSTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        with STATE.lock:
+            STATE.known_macs = set(mac.lower() for mac in data.get("known_macs", []))
+            STATE.host_aliases = {
+                k.lower(): str(v).strip()[:24]
+                for k, v in data.get("aliases", {}).items()
+                if str(v).strip()
+            }
+            for k, v in data.get("dhcp_names", {}).items():
+                kl = k.lower()
+                vs = str(v).strip()[:24]
+                if vs and kl not in STATE.dhcp_names:
+                    STATE.dhcp_names[kl] = vs
+            for k, v in data.get("dhcp_vendors", {}).items():
+                kl = k.lower()
+                vs = str(v).strip()[:32]
+                if vs and kl not in STATE.dhcp_vendors:
+                    STATE.dhcp_vendors[kl] = vs
+            for mac, h in STATE.lan_hosts.items():
+                h["known"] = mac in STATE.known_macs
+                _refresh_host_vendor_locked(mac, h["ip"])
+        _KNOWN_HOSTS_MTIME = mtime
+    except Exception:
+        pass
 
 
 def save_known_hosts():
+    global _KNOWN_HOSTS_MTIME
     try:
         os.makedirs(os.path.dirname(KNOWN_HOSTS_FILE), exist_ok=True)
-        with open(KNOWN_HOSTS_FILE, "w") as f:
-            json.dump({"known_macs": sorted(list(STATE.known_macs))}, f, indent=2)
+        with STATE.lock:
+            payload = {
+                "known_macs": sorted(list(STATE.known_macs)),
+                "aliases": dict(sorted(STATE.host_aliases.items())),
+                "dhcp_names": dict(sorted(STATE.dhcp_names.items())),
+                "dhcp_vendors": dict(sorted(STATE.dhcp_vendors.items())),
+            }
+        tmp_path = KNOWN_HOSTS_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, KNOWN_HOSTS_FILE)
+        _KNOWN_HOSTS_MTIME = os.path.getmtime(KNOWN_HOSTS_FILE)
     except Exception:
         pass
 
@@ -768,6 +810,9 @@ def lan_and_arp_guard_loop():
                     (2, 3, 4),
                 )
 
+            # Reload aliases/known_hosts if modified on disk
+            load_known_hosts(force=False)
+
             # Update LAN hosts list
             new_events = []
             with STATE.lock:
@@ -783,8 +828,9 @@ def lan_and_arp_guard_loop():
                             "last_seen": now,
                             "known": is_known,
                         }
+                        _refresh_host_vendor_locked(mac, ip)
                         if not is_known:
-                            new_events.append((ip, vendor))
+                            new_events.append((ip, STATE.lan_hosts[mac]["vendor"]))
                         queue_hostname_resolve(ip)
                     else:
                         STATE.lan_hosts[mac]["ip"] = ip
@@ -1025,15 +1071,17 @@ def _infer_device_from_name(hostname: str, hint: str, base_vendor: str) -> str:
         inferred = "Raspberry Pi"
     elif any(k in combined for k in ("iphone", "ipad", "macbook", "imac", "appletv", "airpods")):
         inferred = "Apple"
-    elif any(k in combined for k in ("galaxy", "samsung", "sm-g", "sm-a", "sm-s", "tizen")):
+    elif any(k in combined for k in ("galaxy", "samsung", "sm-g", "sm-a", "sm-s", "a55-5g", "a16", "tizen")):
         inferred = "Samsung"
+    elif "kiano" in combined:
+        inferred = "Tablet Kiano"
     elif any(k in combined for k in ("xiaomi", "redmi", "poco", "roborock")):
         inferred = "Xiaomi"
     elif any(k in combined for k in ("pixel", "android", "oneplus", "huawei", "honor", "oppo", "realme")):
         inferred = "Smartfon Android"
     elif any(k in combined for k in ("tasmota", "esphome", "esp_", "esp-", "shelly", "sonoff", "wled", "tuya")):
         inferred = "IoT / SmartHome"
-    elif any(k in combined for k in ("desktop-", "laptop-", "win-", "workstation")):
+    elif any(k in combined for k in ("desktop-", "laptop-", "win-", "workstation", "msft")):
         inferred = "Windows PC"
     elif any(k in combined for k in ("thinkpad", "l540", "t480", "x280", "ideapad")):
         inferred = "Lenovo / PC"
@@ -1054,11 +1102,140 @@ def _infer_device_from_name(hostname: str, hint: str, base_vendor: str) -> str:
             return "Raspberry Pi (Pi OS)"
         if "tuya" in base_vendor.lower() and "tuya" in hint.lower():
             return "Tuya Smart (IoT)"
+        if "msft" in hint.lower() or "dhcp" in hint.lower():
+            return base_vendor
         if len(base_vendor) + len(hint) + 3 <= 32:
             return f"{base_vendor} ({hint})"
         short_v = base_vendor.split()[0]
         return f"{short_v} ({hint})"[:32]
     return base_vendor
+
+
+def _get_display_hostname_locked(mac: str, ip: str) -> str:
+    name = (
+        STATE.host_aliases.get(mac)
+        or STATE.host_names.get(ip)
+        or STATE.dhcp_names.get(mac)
+        or ""
+    )
+    if not name:
+        return "[brama]" if ip == STATE.gateway_ip else "---"
+    return name
+
+
+def _refresh_host_vendor_locked(mac: str, ip: str) -> bool:
+    if mac not in STATE.lan_hosts:
+        return False
+    base_v = lookup_vendor(mac)
+    eff_name = (
+        STATE.host_aliases.get(mac)
+        or STATE.host_names.get(ip)
+        or STATE.dhcp_names.get(mac)
+        or ""
+    )
+    eff_hint = STATE.host_hints.get(ip) or STATE.dhcp_vendors.get(mac) or ""
+    enriched = _infer_device_from_name(eff_name, eff_hint, base_v)
+    if enriched != STATE.lan_hosts[mac]["vendor"]:
+        STATE.lan_hosts[mac]["vendor"] = enriched
+        return True
+    return False
+
+
+def parse_dhcp_packet(data: bytes):
+    """Parse a raw UDP DHCP client packet (BOOTREQUEST) for MAC, Hostname (Opt 12), Vendor Class (Opt 60), IP."""
+    if not data or len(data) < 240:
+        return None
+    if data[0] != 1 or data[1] != 1 or data[2] != 6:
+        return None
+    if data[236:240] != b"\x63\x82\x53\x63":
+        return None
+
+    mac = ":".join(f"{b:02x}" for b in data[28:34])
+    if mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+        return None
+
+    ciaddr = socket.inet_ntoa(data[12:16])
+    req_ip = ciaddr if ciaddr != "0.0.0.0" else ""
+    hostname = ""
+    vendor_cls = ""
+
+    i = 240
+    n = len(data)
+    while i < n:
+        opt = data[i]
+        if opt == 0:
+            i += 1
+            continue
+        if opt == 255:
+            break
+        if i + 1 >= n:
+            break
+        olen = data[i + 1]
+        if i + 2 + olen > n:
+            break
+        val = data[i + 2 : i + 2 + olen]
+        i += 2 + olen
+
+        if opt == 12 and val:
+            raw_h = val.decode("utf-8", "ignore").replace("\x00", "").strip()
+            if raw_h and not raw_h.replace(".", "").isdigit():
+                hostname = raw_h[:24]
+        elif opt == 60 and val:
+            raw_v = val.decode("utf-8", "ignore").replace("\x00", "").strip()
+            if raw_v:
+                vendor_cls = raw_v[:32]
+        elif opt == 50 and olen == 4:
+            req_ip = socket.inet_ntoa(val)
+
+    if not hostname and not vendor_cls:
+        return None
+    return mac, hostname, vendor_cls, req_ip
+
+
+def dhcp_sniffer_loop():
+    """Passive read-only listener for DHCP broadcast requests on UDP/67 (0% network impact, ~0% CPU)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.bind(("0.0.0.0", 67))
+    except Exception:
+        try:
+            sock.close()
+        except Exception:
+            pass
+        return
+
+    while True:
+        try:
+            data, _ = sock.recvfrom(1500)
+            parsed = parse_dhcp_packet(data)
+            if not parsed:
+                continue
+            mac, hostname, vendor_cls, req_ip = parsed
+            persist = False
+            ui_changed = False
+
+            with STATE.lock:
+                if hostname and STATE.dhcp_names.get(mac) != hostname:
+                    STATE.dhcp_names[mac] = hostname
+                    persist = True
+                    ui_changed = True
+                if vendor_cls and STATE.dhcp_vendors.get(mac) != vendor_cls:
+                    STATE.dhcp_vendors[mac] = vendor_cls
+                    persist = True
+                    ui_changed = True
+                if mac in STATE.lan_hosts:
+                    ip = req_ip or STATE.lan_hosts[mac]["ip"]
+                    if _refresh_host_vendor_locked(mac, ip):
+                        ui_changed = True
+
+            if persist:
+                save_known_hosts()
+            if ui_changed:
+                REDRAW_EVENT.set()
+        except Exception:
+            time.sleep(1.0)
 
 
 def dns_resolver_worker():
@@ -1073,7 +1250,10 @@ def dns_resolver_worker():
             with STATE.lock:
                 candidates = [
                     h["ip"] for h in STATE.lan_hosts.values()
-                    if h["ip"] not in STATE.host_names and h["ip"] != "---"
+                    if h["ip"] not in STATE.host_names
+                    and h["mac"] not in STATE.host_aliases
+                    and h["mac"] not in STATE.dhcp_names
+                    and h["ip"] != "---"
                 ]
             for cip in candidates:
                 last_ts, cnt = retry_tracker.get(cip, (0.0, 0))
@@ -1125,15 +1305,9 @@ def dns_resolver_worker():
                     STATE.host_hints[ip] = hint
                     changed = True
 
-                # Enrich vendor field using hostname / hint if helpful
-                eff_name = STATE.host_names.get(ip, "")
-                eff_hint = STATE.host_hints.get(ip, "")
-                for h in STATE.lan_hosts.values():
+                for mac, h in STATE.lan_hosts.items():
                     if h["ip"] == ip:
-                        base_v = lookup_vendor(h["mac"])
-                        enriched = _infer_device_from_name(eff_name, eff_hint, base_v)
-                        if enriched != h["vendor"]:
-                            h["vendor"] = enriched
+                        if _refresh_host_vendor_locked(mac, ip):
                             changed = True
 
             if changed:
@@ -1439,9 +1613,7 @@ def render_tui_screen() -> str:
                 sel_pfx = f"{B_CYA}{BOLD}> {RST}" if is_sel else "  "
 
                 ip = h["ip"]
-                h_name = STATE.host_names.get(ip, "")
-                if not h_name:
-                    h_name = "[brama]" if ip == STATE.gateway_ip else "---"
+                h_name = _get_display_hostname_locked(h["mac"], ip)
                 disp_host = h_name[:16]
                 disp_vendor = h["vendor"][:32]
 
@@ -1461,11 +1633,11 @@ def render_tui_screen() -> str:
             if has_popup:
                 sh = STATE.lan_hosts[sel_mac]
                 sh_ip = sh["ip"]
-                sh_name = STATE.host_names.get(sh_ip, "---")
-                sh_hint = STATE.host_hints.get(sh_ip, "---")
+                sh_name = _get_display_hostname_locked(sh["mac"], sh_ip)
+                sh_hint = STATE.host_hints.get(sh_ip) or STATE.dhcp_vendors.get(sh["mac"]) or "---"
                 lines.append("")
                 lines.append(f" {B_CYA}+--- SZCZEGOLY URZADZENIA: {sh_ip} ({sh['mac']}) -----------------------------+{RST}")
-                lines.append(f" {B_CYA}|{RST} Hostname:  {sh_name:<24} Pierwsze widz.: {sh['first_seen']:<24} {B_CYA}|{RST}")
+                lines.append(f" {B_CYA}|{RST} Hostname:  {sh_name[:24]:<24} Pierwsze widz.: {sh['first_seen']:<24} {B_CYA}|{RST}")
                 lines.append(f" {B_CYA}|{RST} Producent: {sh['vendor'][:24]:<24} Info/Baner:     {sh_hint[:24]:<24} {B_CYA}|{RST}")
                 lines.append(f" {B_CYA}|{RST} Status:    {'ZNANE (Autoryzowane)' if sh['known'] else 'NOWE / NIEAUTORYZOWANE':<24} [Enter/Z/O] Zmien  [Esc] Zamknij     {B_CYA}|{RST}")
                 lines.append(f" {B_CYA}+--------------------------------------------------------------------------------+{RST}")
@@ -1769,6 +1941,7 @@ def main():
     threading.Thread(target=monitor_ping_and_system_loop, daemon=True).start()
     threading.Thread(target=lan_and_arp_guard_loop, daemon=True).start()
     threading.Thread(target=canary_honeypot_loop, daemon=True).start()
+    threading.Thread(target=dhcp_sniffer_loop, daemon=True).start()
     threading.Thread(target=dns_resolver_worker, daemon=True).start()
     threading.Thread(target=input_reader_loop, daemon=True).start()
 
