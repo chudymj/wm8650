@@ -230,6 +230,10 @@ fi
 [ -f "$SCRIPT_DIR/tools/soc" ] && cp "$SCRIPT_DIR/tools/soc" "$MNT_ROOT/usr/local/bin/soc"
 [ -f "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" ] && \
     cp "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" "$MNT_ROOT/usr/local/bin/wm8650-soc-dashboard"
+if [ -f "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" ]; then
+    mkdir -p "$MNT_ROOT/etc/wm8650-soc"
+    cp "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" "$MNT_ROOT/etc/wm8650-soc/oui.tsv.gz"
+fi
 chmod 755 "$MNT_ROOT/usr/local/bin/"* 2>/dev/null || true
 
 if [ -f "$SCRIPT_DIR/soc_dashboard/wm8650-soc.init" ]; then

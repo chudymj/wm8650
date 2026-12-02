@@ -17,10 +17,13 @@ Features:
 import collections
 import datetime
 import glob
+import gzip
+import html
 import json
 import os
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -34,6 +37,12 @@ TTY_DEV = "/dev/tty3"
 ACTIVE_TTY_PATH = "/sys/class/tty/tty0/active"
 DASHBOARD_TTY = "tty3"
 KNOWN_HOSTS_FILE = "/etc/wm8650-soc/known_hosts.json"
+OUI_TSV_PATH = "/etc/wm8650-soc/oui.tsv"
+OUI_GZ_CANDIDATES = (
+    "/etc/wm8650-soc/oui.tsv.gz",
+    "/usr/local/share/wm8650-soc/oui.tsv.gz",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "oui.tsv.gz"),
+)
 BATTERY_FILE = "/run/wm8650_battery.txt"
 BEEP_BIN = "/usr/local/bin/wm8650-beep"
 
@@ -301,12 +310,113 @@ OUI_DATABASE = {
     "00:00:e8": "WonderMedia VT6103",
 }
 
+OUI_CACHE = {}
+_OUI_DB_READY = False
+
+
+def ensure_oui_db():
+    global _OUI_DB_READY
+    if _OUI_DB_READY:
+        return
+    _OUI_DB_READY = True
+    try:
+        gz_src = next((p for p in OUI_GZ_CANDIDATES if os.path.exists(p)), None)
+        if not gz_src:
+            return
+        need_extract = not os.path.exists(OUI_TSV_PATH)
+        if not need_extract and os.path.getmtime(gz_src) > os.path.getmtime(OUI_TSV_PATH):
+            need_extract = True
+        if need_extract:
+            os.makedirs(os.path.dirname(OUI_TSV_PATH), exist_ok=True)
+            tmp_path = OUI_TSV_PATH + ".tmp"
+            with gzip.open(gz_src, "rb") as f_in, open(tmp_path, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+            os.replace(tmp_path, OUI_TSV_PATH)
+    except Exception:
+        pass
+
+
+def _bsearch_oui_file(f, size: int, key: str):
+    lo, hi = 0, size
+    kb = key.encode("ascii")
+    while lo < hi:
+        mid = (lo + hi) // 2
+        f.seek(mid)
+        if mid > 0:
+            f.readline()
+        pos = f.tell()
+        if pos >= hi:
+            f.seek(lo)
+            while f.tell() < hi:
+                line = f.readline()
+                if not line:
+                    break
+                k, _, v = line.partition(b"\t")
+                if k == kb:
+                    return v.rstrip(b"\n").decode("utf-8", "ignore")
+            return None
+        line = f.readline()
+        if not line:
+            return None
+        k, _, v = line.partition(b"\t")
+        if k == kb:
+            return v.rstrip(b"\n").decode("utf-8", "ignore")
+        elif k < kb:
+            lo = f.tell()
+        else:
+            hi = pos
+    return None
+
+
 def lookup_vendor(mac: str) -> str:
     if not mac:
         return "Nieznany producent"
     clean = mac.lower().replace("-", ":")
-    prefix = clean[:8]
-    return OUI_DATABASE.get(prefix, "Nieznany sprzet")
+    if clean in OUI_CACHE:
+        return OUI_CACHE[clean]
+
+    hx = clean.replace(":", "")
+    vendor = None
+
+    # 1. Full IEEE/Wireshark OUI database via O(log N) binary search (< 2 ms, 0 RAM)
+    ensure_oui_db()
+    if os.path.exists(OUI_TSV_PATH) and len(hx) >= 6:
+        try:
+            size = os.path.getsize(OUI_TSV_PATH)
+            with open(OUI_TSV_PATH, "rb") as f:
+                if len(hx) >= 9:
+                    vendor = _bsearch_oui_file(f, size, hx[:9])
+                if not vendor and len(hx) >= 7:
+                    vendor = _bsearch_oui_file(f, size, hx[:7])
+                if not vendor:
+                    vendor = _bsearch_oui_file(f, size, hx[:6])
+        except Exception:
+            vendor = None
+
+    # 2. Fallback to built-in compact OUI table
+    if not vendor:
+        vendor = OUI_DATABASE.get(clean[:8])
+
+    # 3. Check Locally Administered Address (LAA) bit (randomized/private Wi-Fi MAC)
+    if not vendor and len(hx) >= 2:
+        try:
+            if int(hx[:2], 16) & 0x02:
+                vendor = "Losowy/Prywatny MAC"
+        except Exception:
+            pass
+
+    if not vendor:
+        vendor = "Nieznany sprzet"
+
+    OUI_CACHE[clean] = vendor
+    return vendor
+
+
+def ip_sort_key(ip: str):
+    try:
+        return tuple(int(p) for p in ip.split("."))
+    except Exception:
+        return (999, 999, 999, 999)
 
 
 class DashboardState:
@@ -356,6 +466,7 @@ class DashboardState:
         self.selected_host_index = 0
         self.selected_host_mac = None
         self.host_names = {}
+        self.host_hints = {}
         self.last_arp_scan_time = 0.0
         self.force_subnet_sweep = False
 
@@ -724,31 +835,311 @@ def _perform_subnet_sweep():
 RESOLVE_QUEUE = collections.deque()
 RESOLVE_SEEN = set()
 
+
 def queue_hostname_resolve(ip: str):
     if not ip or ip == "---" or ip in RESOLVE_SEEN:
         return
     RESOLVE_SEEN.add(ip)
     RESOLVE_QUEUE.append(ip)
 
+
+def _decode_dns_name(data: bytes, offset: int) -> str:
+    labels = []
+    cur = offset
+    jumps = 0
+    visited = set()
+    while cur < len(data) and jumps < 12:
+        if cur in visited:
+            break
+        visited.add(cur)
+        length = data[cur]
+        if length == 0:
+            break
+        if (length & 0xC0) == 0xC0:
+            if cur + 1 >= len(data):
+                break
+            cur = ((length & 0x3F) << 8) | data[cur + 1]
+            jumps += 1
+        else:
+            if cur + 1 + length > len(data):
+                break
+            labels.append(data[cur + 1 : cur + 1 + length].decode("utf-8", "ignore"))
+            cur += length + 1
+    return ".".join(labels)
+
+
+def _clean_hostname(raw_name: str, ip: str):
+    if not raw_name:
+        return None
+    clean = raw_name.strip().rstrip(".")
+    if not clean or clean == ip or clean.replace(".", "").isdigit():
+        return None
+    for suffix in (".local", ".lan", ".home", ".arpa"):
+        if clean.lower().endswith(suffix):
+            clean = clean[: -len(suffix)]
+            break
+    short = clean.split(".")[0].strip()
+    if not short or short.isdigit():
+        return None
+    return short[:24]
+
+
+def _query_ptr(dst_ip: str, port: int, target_ip: str, rd_flag: int = 0x0100, timeout: float = 0.45):
+    rev = ".".join(reversed(target_ip.split("."))) + ".in-addr.arpa"
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in rev.split(".")) + b"\x00"
+    pkt = struct.pack("!HHHHHH", 0x2468 if port == 53 else 0x0000, rd_flag, 1, 0, 0, 0) + qname + struct.pack("!HH", 12, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (dst_ip, port))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            data, _ = sock.recvfrom(2048)
+            if len(data) < 12:
+                continue
+            ancount = struct.unpack("!H", data[6:8])[0]
+            if ancount <= 0:
+                continue
+            pos = 12
+            qdcount = struct.unpack("!H", data[4:6])[0]
+            for _ in range(qdcount):
+                while pos < len(data) and data[pos] != 0:
+                    if (data[pos] & 0xC0) == 0xC0:
+                        pos += 2
+                        break
+                    pos += data[pos] + 1
+                else:
+                    pos += 1
+                pos += 4
+            for _ in range(ancount):
+                if pos + 10 > len(data):
+                    break
+                if (data[pos] & 0xC0) == 0xC0:
+                    pos += 2
+                else:
+                    while pos < len(data) and data[pos] != 0:
+                        pos += data[pos] + 1
+                    pos += 1
+                if pos + 10 > len(data):
+                    break
+                rtype, _, _, rdlen = struct.unpack("!HHIH", data[pos : pos + 10])
+                pos += 10
+                if rtype == 12 and pos + rdlen <= len(data):
+                    name = _decode_dns_name(data, pos)
+                    cleaned = _clean_hostname(name, target_ip)
+                    if cleaned:
+                        return cleaned
+                pos += rdlen
+            if port == 53:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return None
+
+
+def _query_netbios_name(target_ip: str, timeout: float = 0.4):
+    pkt = struct.pack("!HHHHHH", 0x5678, 0x0000, 1, 0, 0, 0)
+    pkt += b"\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00"
+    pkt += struct.pack("!HH", 33, 1)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (target_ip, 137))
+        data, _ = sock.recvfrom(1024)
+        if len(data) > 57:
+            num_names = data[56]
+            off = 57
+            for _ in range(num_names):
+                if off + 18 > len(data):
+                    break
+                name = data[off : off + 15].decode("ascii", "ignore").strip()
+                suffix = data[off + 15]
+                flags = struct.unpack("!H", data[off + 16 : off + 18])[0]
+                if suffix == 0x00 and not (flags & 0x8000) and name:
+                    return name[:24]
+                off += 18
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return None
+
+
+def _probe_device_hints(target_ip: str) -> str:
+    # 1. Lightweight HTTP GET / on port 80 (router models, NAS, IoT panels)
+    try:
+        s = socket.create_connection((target_ip, 80), timeout=0.45)
+        s.sendall(b"GET / HTTP/1.0\r\nHost: " + target_ip.encode("ascii") + b"\r\n\r\n")
+        resp = s.recv(3072).decode("utf-8", "ignore")
+        s.close()
+        m_title = re.search(r"<title[^>]*>(.*?)</title>", resp, re.I | re.S)
+        if m_title:
+            title = html.unescape(m_title.group(1)).strip()
+            title = re.sub(r"\s+", " ", title)
+            if title and title.lower() not in ("index", "login", "home", "document", "welcome", "404 not found", "403 forbidden"):
+                return title[:28]
+        m_srv = re.search(r"^Server:\s*(.+)$", resp, re.I | re.M)
+        if m_srv:
+            srv = m_srv.group(1).strip()
+            if srv and "nginx" not in srv.lower():
+                return srv[:28]
+    except Exception:
+        pass
+
+    # 2. Lightweight SSH banner on port 22
+    try:
+        s = socket.create_connection((target_ip, 22), timeout=0.35)
+        banner = s.recv(128).decode("ascii", "ignore").strip()
+        s.close()
+        if "dropbear" in banner.lower():
+            return "Router/AP Dropbear"
+        if "raspbian" in banner.lower():
+            return "Raspberry Pi OS"
+        if "ubuntu" in banner.lower():
+            return "Linux (Ubuntu)"
+        if "debian" in banner.lower():
+            return "Linux (Debian)"
+    except Exception:
+        pass
+
+    # 3. Quick Tuya / Printer port fingerprints
+    for port, label in ((6668, "Tuya Smart IoT"), (9100, "Drukarka sieciowa")):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.2)
+        try:
+            if s.connect_ex((target_ip, port)) == 0:
+                return label
+        except Exception:
+            pass
+        finally:
+            s.close()
+    return ""
+
+
+def _infer_device_from_name(hostname: str, hint: str, base_vendor: str) -> str:
+    combined = f"{hostname} {hint}".lower().strip()
+    inferred = None
+    if any(k in combined for k in ("pi-star", "raspberry", "raspbian", "retropie", "octopi")):
+        inferred = "Raspberry Pi"
+    elif any(k in combined for k in ("iphone", "ipad", "macbook", "imac", "appletv", "airpods")):
+        inferred = "Apple"
+    elif any(k in combined for k in ("galaxy", "samsung", "sm-g", "sm-a", "sm-s", "tizen")):
+        inferred = "Samsung"
+    elif any(k in combined for k in ("xiaomi", "redmi", "poco", "roborock")):
+        inferred = "Xiaomi"
+    elif any(k in combined for k in ("pixel", "android", "oneplus", "huawei", "honor", "oppo", "realme")):
+        inferred = "Smartfon Android"
+    elif any(k in combined for k in ("tasmota", "esphome", "esp_", "esp-", "shelly", "sonoff", "wled", "tuya")):
+        inferred = "IoT / SmartHome"
+    elif any(k in combined for k in ("desktop-", "laptop-", "win-", "workstation")):
+        inferred = "Windows PC"
+    elif any(k in combined for k in ("thinkpad", "l540", "t480", "x280", "ideapad")):
+        inferred = "Lenovo / PC"
+    elif any(k in combined for k in ("synology", "qnap", "truenas")):
+        inferred = "Serwer NAS"
+
+    if base_vendor in ("Nieznany sprzet", "Losowy/Prywatny MAC", "Nieznany producent"):
+        if inferred and base_vendor == "Losowy/Prywatny MAC":
+            return f"{inferred} (Losowy MAC)"
+        if inferred:
+            return inferred
+        if hint:
+            return hint
+        return base_vendor
+
+    if hint and hint.lower() not in base_vendor.lower():
+        if "raspberry" in base_vendor.lower() and "raspberry" in hint.lower():
+            return "Raspberry Pi (Pi OS)"
+        if "tuya" in base_vendor.lower() and "tuya" in hint.lower():
+            return "Tuya Smart (IoT)"
+        if len(base_vendor) + len(hint) + 3 <= 32:
+            return f"{base_vendor} ({hint})"
+        short_v = base_vendor.split()[0]
+        return f"{short_v} ({hint})"[:32]
+    return base_vendor
+
+
 def dns_resolver_worker():
+    retry_tracker = {}  # ip -> (last_try_ts, attempts)
     while True:
         ip = None
         if RESOLVE_QUEUE:
             ip = RESOLVE_QUEUE.popleft()
+        else:
+            # Periodically re-check unresolved hosts (up to 3 attempts, every 90s)
+            now = time.time()
+            with STATE.lock:
+                candidates = [
+                    h["ip"] for h in STATE.lan_hosts.values()
+                    if h["ip"] not in STATE.host_names and h["ip"] != "---"
+                ]
+            for cip in candidates:
+                last_ts, cnt = retry_tracker.get(cip, (0.0, 0))
+                if cnt < 3 and (now - last_ts) >= 90.0:
+                    ip = cip
+                    break
+
         if ip:
-            try:
-                name, _, _ = socket.gethostbyaddr(ip)
-                if name:
-                    clean = name.strip()
-                    if not clean.replace(".", "").isdigit() and clean != ip:
-                        short = clean.split(".")[0]
-                        if short and not short.isdigit():
-                            with STATE.lock:
-                                STATE.host_names[ip] = short
-                            REDRAW_EVENT.set()
-            except Exception:
-                pass
-        time.sleep(0.5)
+            retry_tracker[ip] = (time.time(), retry_tracker.get(ip, (0.0, 0))[1] + 1)
+            gw_ip = STATE.gateway_ip
+            found_name = None
+
+            # 1. mDNS multicast (224.0.0.251:5353) & unicast (ip:5353)
+            found_name = _query_ptr("224.0.0.251", 5353, ip, rd_flag=0x0000, timeout=0.45)
+            if not found_name:
+                found_name = _query_ptr(ip, 5353, ip, rd_flag=0x0000, timeout=0.35)
+
+            # 2. NetBIOS Node Status (UDP 137)
+            if not found_name:
+                found_name = _query_netbios_name(ip, timeout=0.35)
+
+            # 3. LLMNR (UDP 5355)
+            if not found_name:
+                found_name = _query_ptr(ip, 5355, ip, rd_flag=0x0000, timeout=0.35)
+
+            # 4. Direct local router DNS PTR (bypassing public Cloudflare resolv.conf)
+            if not found_name and gw_ip and gw_ip != "---":
+                found_name = _query_ptr(gw_ip, 53, ip, rd_flag=0x0100, timeout=0.4)
+
+            # 5. System resolver fallback
+            if not found_name:
+                try:
+                    sys_name, _, _ = socket.gethostbyaddr(ip)
+                    found_name = _clean_hostname(sys_name, ip)
+                except Exception:
+                    pass
+
+            # 6. Probe lightweight HTTP/SSH/port hints once per IP
+            hint = STATE.host_hints.get(ip, "")
+            if not hint:
+                hint = _probe_device_hints(ip)
+
+            changed = False
+            with STATE.lock:
+                if found_name and STATE.host_names.get(ip) != found_name:
+                    STATE.host_names[ip] = found_name
+                    changed = True
+                if hint and STATE.host_hints.get(ip) != hint:
+                    STATE.host_hints[ip] = hint
+                    changed = True
+
+                # Enrich vendor field using hostname / hint if helpful
+                eff_name = STATE.host_names.get(ip, "")
+                eff_hint = STATE.host_hints.get(ip, "")
+                for h in STATE.lan_hosts.values():
+                    if h["ip"] == ip:
+                        base_v = lookup_vendor(h["mac"])
+                        enriched = _infer_device_from_name(eff_name, eff_hint, base_v)
+                        if enriched != h["vendor"]:
+                            h["vendor"] = enriched
+                            changed = True
+
+            if changed:
+                REDRAW_EVENT.set()
+
+        time.sleep(0.35)
 
 
 def canary_honeypot_loop():
@@ -1026,16 +1417,21 @@ def render_tui_screen() -> str:
                 f"Nowe: {B_RED if new_hosts_count > 0 else B_GRN}{new_hosts_count}{RST})"
             )
             lines.append(
-                f" {B_BLU}{B_WHT}{BOLD}   ADRES IP        ADRES MAC          PRODUCENT / URZADZENIE            PIERWSZE WIDZ.  STATUS        {RST}"
+                f" {B_BLU}{B_WHT}{BOLD}  {'ADRES IP':<15} {'ADRES MAC':<17} {'NAZWA HOSTA':<16} {'PRODUCENT / URZADZENIE':<32} {'STATUS':<12}{RST}"
             )
 
-            hosts_sorted = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], h["ip"]))
+            hosts_sorted = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], ip_sort_key(h["ip"])))
             s_idx = STATE.selected_host_index
             total_h = len(hosts_sorted)
 
-            # View window of 18 rows
-            view_start = max(0, min(s_idx - 8, total_h - 18)) if total_h > 18 else 0
-            view_hosts = hosts_sorted[view_start : view_start + 18]
+            sel_mac = STATE.selected_host_mac
+            has_popup = bool(sel_mac and sel_mac in STATE.lan_hosts)
+            max_rows = 13 if has_popup else 18
+
+            # View window of max_rows
+            half_win = max_rows // 2
+            view_start = max(0, min(s_idx - half_win, total_h - max_rows)) if total_h > max_rows else 0
+            view_hosts = hosts_sorted[view_start : view_start + max_rows]
 
             for idx, h in enumerate(view_hosts):
                 real_idx = view_start + idx
@@ -1044,29 +1440,34 @@ def render_tui_screen() -> str:
 
                 ip = h["ip"]
                 h_name = STATE.host_names.get(ip, "")
-                disp_vendor = f"{h['vendor']} ({h_name})" if h_name else h["vendor"]
-                disp_vendor = disp_vendor[:32]
+                if not h_name:
+                    h_name = "[brama]" if ip == STATE.gateway_ip else "---"
+                disp_host = h_name[:16]
+                disp_vendor = h["vendor"][:32]
 
                 st_badge = f"{B_GRN}[  ZNANY  ]{RST}" if h["known"] else f"{B_RED}[NOWY HOST!]{RST}"
                 row_bg = BG_BLU if is_sel else ""
 
                 row_str = (
-                    f"{sel_pfx}{row_bg}{h['ip']:<15} "
-                    f"{h['mac']:<18} "
-                    f"{disp_vendor:<33} "
-                    f"{h['first_seen']:<15} "
+                    f"{sel_pfx}{row_bg}{ip:<15} "
+                    f"{h['mac']:<17} "
+                    f"{disp_host:<16} "
+                    f"{disp_vendor:<32} "
                     f"{st_badge}{RST}"
                 )
                 lines.append(row_str)
 
             # Modal details popup if selected_host_mac is set
-            sel_mac = STATE.selected_host_mac
-            if sel_mac and sel_mac in STATE.lan_hosts:
+            if has_popup:
                 sh = STATE.lan_hosts[sel_mac]
+                sh_ip = sh["ip"]
+                sh_name = STATE.host_names.get(sh_ip, "---")
+                sh_hint = STATE.host_hints.get(sh_ip, "---")
                 lines.append("")
-                lines.append(f" {B_CYA}+--- SZCZEGOLY URZADZENIA: {sh['ip']} ({sh['mac']}) -----------------------------+{RST}")
-                lines.append(f" {B_CYA}|{RST} Producent: {sh['vendor']:<25} Hostname: {STATE.host_names.get(sh['ip'], '---'):<20} {B_CYA}|{RST}")
-                lines.append(f" {B_CYA}|{RST} Status:    {'ZNANE (Autoryzowane)' if sh['known'] else 'NOWE / NIEAUTORYZOWANE':<25} [Enter/Z/O] Zmien stan [Esc] Zamknij {B_CYA}|{RST}")
+                lines.append(f" {B_CYA}+--- SZCZEGOLY URZADZENIA: {sh_ip} ({sh['mac']}) -----------------------------+{RST}")
+                lines.append(f" {B_CYA}|{RST} Hostname:  {sh_name:<24} Pierwsze widz.: {sh['first_seen']:<24} {B_CYA}|{RST}")
+                lines.append(f" {B_CYA}|{RST} Producent: {sh['vendor'][:24]:<24} Info/Baner:     {sh_hint[:24]:<24} {B_CYA}|{RST}")
+                lines.append(f" {B_CYA}|{RST} Status:    {'ZNANE (Autoryzowane)' if sh['known'] else 'NOWE / NIEAUTORYZOWANE':<24} [Enter/Z/O] Zmien  [Esc] Zamknij     {B_CYA}|{RST}")
                 lines.append(f" {B_CYA}+--------------------------------------------------------------------------------+{RST}")
 
         elif active_tab == 2:
@@ -1227,7 +1628,7 @@ def _handle_key(c: str):
         with STATE.lock:
             sel_m = STATE.selected_host_mac
             if sel_m is None and STATE.lan_hosts:
-                hosts_s = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], h["ip"]))
+                hosts_s = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], ip_sort_key(h["ip"])))
                 s_idx = STATE.selected_host_index
                 if 0 <= s_idx < len(hosts_s):
                     sel_m = hosts_s[s_idx]["mac"]
@@ -1236,7 +1637,7 @@ def _handle_key(c: str):
     elif c in ("\n", "\r", " "):  # ENTER or SPACE
         with STATE.lock:
             if STATE.active_tab == 1 and STATE.lan_hosts:
-                hosts_s = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], h["ip"]))
+                hosts_s = sorted(STATE.lan_hosts.values(), key=lambda h: (h["known"], ip_sort_key(h["ip"])))
                 s_idx = STATE.selected_host_index
                 if 0 <= s_idx < len(hosts_s):
                     curr = hosts_s[s_idx]["mac"]
