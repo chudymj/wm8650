@@ -607,6 +607,8 @@ def switch_to_terminal():
 # ---------------------------------------------------------------------------
 
 def monitor_ping_and_system_loop():
+    prev_cpu_total = 0
+    prev_cpu_idle = 0
     while True:
         try:
             # 1. Gateway IP & Interface
@@ -708,11 +710,20 @@ def monitor_ping_and_system_loop():
             except Exception:
                 pass
 
-            # 7. Hardware Telemetry
+            # 7. Hardware Telemetry (real CPU % via /proc/stat delta)
             try:
-                with open("/proc/loadavg", "r") as f:
-                    load1 = float(f.read().split()[0])
-                    STATE.cpu_load_pct = min(100.0, round(load1 * 100.0, 1))
+                with open("/proc/stat", "r") as f:
+                    parts = f.readline().split()
+                if len(parts) >= 5 and parts[0] == "cpu":
+                    vals = [int(x) for x in parts[1:]]
+                    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                    total = sum(vals)
+                    if prev_cpu_total > 0 and total > prev_cpu_total:
+                        dt_tot = total - prev_cpu_total
+                        dt_idle = idle - prev_cpu_idle
+                        STATE.cpu_load_pct = round(max(0.0, min(100.0, (dt_tot - dt_idle) * 100.0 / dt_tot)), 1)
+                    prev_cpu_total = total
+                    prev_cpu_idle = idle
             except Exception:
                 pass
 
