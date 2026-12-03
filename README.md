@@ -4,6 +4,13 @@ Kompletny zestaw narzędzi, konfiguracji i skryptów umożliwiający uruchomieni
 
 Projekt zastępuje przestarzałego i nieużywalnego Androida 2.2 (Froyo) / Linuksa 2.6.32 ultralekkim, w pełni funkcjonalnym systemem serwerowo-konsolowym ze wsparciem dla sieci Wi-Fi, Ethernet, ZRAM oraz nowoczesnych protokołów (OpenSSH, WPA2, TLS 1.3).
 
+> 🛡️ **NOWOŚĆ (Gałąź `feature/tui-text-dashboard`):**
+> Lekki **Domowy Monitor Sieci + System Wykrywania Włamań (SOC / IDS / Canary Honeypot)** w natywnym trybie tekstowym TUI (`fbcon` 100×30 na `tty3`, ~27 MB RAM całego systemu) z pełną bazą OUI (58 930 prefiksów), pasywnym snifferem DHCP, pomiarem baterii SAR-ADC (`VT1609`), alarmami dźwiękowymi (`VT1603 I2S`) + wibracją oraz przełączaniem na konsolę (`tty1` ↔ `tty3`). Pełna dokumentacja i historia prac w **[PLAN_ROZBUDOWY_SOC_IDS.md](./PLAN_ROZBUDOWY_SOC_IDS.md)** (archiwum wariantu graficznego znajduje się na gałęzi `feature/soc-ids-dashboard`).
+>
+> **Szybka aktualizacja istniejącej karty SD lub działającego tabletu (bez formatowania!):**
+> * Karta SD w czytniku PC: `sudo ./update_soc_dashboard.sh /dev/sdX` (lub `/dev/mmcblk0`)
+> * Bezpośrednio przez SSH na włączony tablet: `./update_soc_dashboard.sh user@192.168.9.34`
+
 ---
 
 ## 📱 Specyfikacja sprzętowa tabletu (`puzhi_7inch_vt1609_ts`)
@@ -56,8 +63,16 @@ wm8650/
 │   ├── wm8650-mid.dts            # Drzewo urządzeń (DTS) z konfiguracją pamięci i LCD
 │   └── build_kernel.sh           # Zautomatyzowany skrypt pobierający i kompilujący Linux 6.1 LTS
 │
+├── soc_dashboard/                # Cyber-Rama SOC & Domowy IDS (TUI fbcon + baza OUI)
+│   ├── wm8650_soc_tui.py         # Główny demon TUI (100x30 ANSI, mDNS/DHCP/ARP/Honeypot)
+│   ├── wm8650_soc_dashboard.py   # Aktywny punkt wejścia usługi (/usr/local/bin/wm8650-soc-dashboard)
+│   ├── wm8650-soc.init           # Skrypt SysVinit uruchamiający dashboard na tty3
+│   └── oui.tsv.gz                # Skompresowana baza 58 930 prefiksów MAC (IEEE/Wireshark)
+│
 ├── tools/                        # Narzędzia systemowe
 │   ├── wm8650_wifi_on.c          # Program C włączający zasilanie Wi-Fi (GPIO bank 0 pin 6)
+│   ├── wm8650_beep.c             # Sygnalizator dźwięku VT1603 I2S i wibratora (GPIO 0 pin 2)
+│   ├── soc                       # Skrypt przełączający z powrotem na ekran SOC (chvt 3)
 │   ├── wifi-menu                 # Interaktywny skaner i kreator połączeń Wi-Fi (whiptail)
 │   └── Makefile                  # Plik kompilacji narzędzi
 │
