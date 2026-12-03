@@ -2240,7 +2240,8 @@ def _handle_key(c: str):
 
 
 def input_reader_loop():
-    # 1. Open /dev/tty3
+    # 1. Open /dev/tty3 (primary keyboard source for active fbcon VT;
+    #    never read /dev/input/event* simultaneously with tty3 or keys fire twice!)
     tty_fd = None
     old_term = None
     if os.path.exists(TTY_DEV):
@@ -2251,16 +2252,37 @@ def input_reader_loop():
         except Exception:
             tty_fd = None
 
-    # 2. Modern Linux evdev devices (/dev/input/event*)
+    # 2. Fallback Linux evdev devices (/dev/input/event*) ONLY if /dev/tty3 is unavailable
     evdev_fds = {}
     last_evdev_scan = 0.0
     EV_FORMAT = "llHHi"
     EV_SIZE = struct.calcsize(EV_FORMAT)
 
+    last_key = ""
+    last_key_ts = 0.0
+
+    def _dispatch_key(k: str):
+        nonlocal last_key, last_key_ts
+        if not is_dashboard_vt_active():
+            return
+        kl = k.lower()
+        now_m = time.monotonic()
+        if kl in ("n", "m", "a", "s", "c", "z", "o", "\t", "5", "q", "t"):
+            min_dt = 0.30
+        elif kl == "b":
+            min_dt = 0.20
+        else:
+            min_dt = 0.06
+        if kl == last_key and (now_m - last_key_ts) < min_dt:
+            return
+        last_key = kl
+        last_key_ts = now_m
+        _handle_key(k)
+
     try:
         while True:
             now = time.time()
-            if now - last_evdev_scan >= 3.0:
+            if tty_fd is None and now - last_evdev_scan >= 3.0:
                 last_evdev_scan = now
                 current_devs = set(glob.glob("/dev/input/event*"))
                 for path in list(evdev_fds.keys()):
@@ -2280,7 +2302,8 @@ def input_reader_loop():
             rlist = []
             if tty_fd is not None:
                 rlist.append(tty_fd)
-            rlist.extend(evdev_fds.values())
+            else:
+                rlist.extend(evdev_fds.values())
 
             readable, _, _ = select.select(rlist, [], [], 0.2)
             for r in readable:
@@ -2290,11 +2313,14 @@ def input_reader_loop():
                         if not seq:
                             continue
                         if seq == "\x1b[A" or seq in ("k", "K"):
-                            _handle_key("UP")
+                            _dispatch_key("UP")
                         elif seq == "\x1b[B" or seq in ("j", "J"):
-                            _handle_key("DOWN")
+                            _dispatch_key("DOWN")
+                        elif seq.startswith("\x1b") and len(seq) > 1:
+                            # Ignore other ANSI CSI/function sequences so Left/Right don't trigger ESC
+                            continue
                         else:
-                            _handle_key(seq[0])
+                            _dispatch_key(seq[0])
                     except Exception:
                         pass
                 elif r in evdev_fds.values():
@@ -2302,39 +2328,39 @@ def input_reader_loop():
                         buf = os.read(r, EV_SIZE * 16)
                         for offset in range(0, len(buf) - EV_SIZE + 1, EV_SIZE):
                             _, _, ev_type, ev_code, ev_val = struct.unpack(EV_FORMAT, buf[offset : offset + EV_SIZE])
-                            if ev_type == 1 and ev_val == 1:  # EV_KEY Pressed
+                            if ev_type == 1 and ev_val == 1:  # EV_KEY Pressed (rising edge only)
                                 if ev_code in (2, 3, 4, 5):  # Keys 1-4
-                                    _handle_key(str(ev_code - 1))
+                                    _dispatch_key(str(ev_code - 1))
                                 elif ev_code in (6, 20, 16):  # Key 5, T or Q
-                                    _handle_key("5")
+                                    _dispatch_key("5")
                                 elif ev_code in (1, 45):  # ESC or X
-                                    _handle_key("\x1b")
+                                    _dispatch_key("\x1b")
                                 elif ev_code in (103, 37):  # UP or K
-                                    _handle_key("UP")
+                                    _dispatch_key("UP")
                                 elif ev_code in (108, 36):  # DOWN or J
-                                    _handle_key("DOWN")
+                                    _dispatch_key("DOWN")
                                 elif ev_code in (28, 57):  # ENTER or SPACE
-                                    _handle_key("\n")
+                                    _dispatch_key("\n")
                                 elif ev_code in (30,):  # A
-                                    _handle_key("a")
+                                    _dispatch_key("a")
                                 elif ev_code in (31,):  # S
-                                    _handle_key("s")
+                                    _dispatch_key("s")
                                 elif ev_code in (46,):  # C
-                                    _handle_key("c")
+                                    _dispatch_key("c")
                                 elif ev_code in (50,):  # M
-                                    _handle_key("m")
+                                    _dispatch_key("m")
                                 elif ev_code in (44, 24):  # Z or O
-                                    _handle_key("z")
+                                    _dispatch_key("z")
                                 elif ev_code == 48:  # B
-                                    _handle_key("b")
+                                    _dispatch_key("b")
                                 elif ev_code == 49:  # N
-                                    _handle_key("n")
+                                    _dispatch_key("n")
                                 elif ev_code in (13, 78):  # =/+ or KP+
-                                    _handle_key("+")
+                                    _dispatch_key("+")
                                 elif ev_code in (12, 74):  # - or KP-
-                                    _handle_key("-")
+                                    _dispatch_key("-")
                                 elif ev_code == 15:  # TAB
-                                    _handle_key("\t")
+                                    _dispatch_key("\t")
                     except Exception:
                         pass
     finally:
