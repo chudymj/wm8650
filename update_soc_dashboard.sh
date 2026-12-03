@@ -74,6 +74,7 @@ if [[ "$TARGET" == /dev/* ]]; then
     cp -v "$SCRIPT_DIR/tools/wm8650_beep" "$MNT_ROOT/usr/local/bin/wm8650-beep"
     cp -v "$SCRIPT_DIR/tools/wifi-menu" "$MNT_ROOT/usr/local/bin/wifi-menu"
     cp -v "$SCRIPT_DIR/tools/soc" "$MNT_ROOT/usr/local/bin/soc"
+    cp -v "$SCRIPT_DIR/tools/wm8650-backlight" "$MNT_ROOT/usr/local/bin/wm8650-backlight"
     cp -v "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" "$MNT_ROOT/usr/local/bin/wm8650-soc-dashboard"
     if [ -f "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" ]; then
         cp -v "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" "$MNT_ROOT/etc/wm8650-soc/oui.tsv.gz"
@@ -140,6 +141,7 @@ scp $SSH_OPTS "$SCRIPT_DIR/tools/wm8650_wifi_on" \
     "$SCRIPT_DIR/tools/wm8650_beep" \
     "$SCRIPT_DIR/tools/wifi-menu" \
     "$SCRIPT_DIR/tools/soc" \
+    "$SCRIPT_DIR/tools/wm8650-backlight" \
     "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" \
     "$SCRIPT_DIR/soc_dashboard/wm8650-soc.init" \
     "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" \
@@ -157,8 +159,9 @@ ssh $SSH_OPTS "$SSH_TARGET" "sh -e -c '
     \$SUDO mv /tmp/wm8650_beep /usr/local/bin/wm8650-beep
     \$SUDO mv /tmp/wifi-menu /usr/local/bin/wifi-menu
     \$SUDO mv /tmp/soc /usr/local/bin/soc
+    \$SUDO mv /tmp/wm8650-backlight /usr/local/bin/wm8650-backlight
     \$SUDO mv /tmp/wm8650_soc_dashboard.py /usr/local/bin/wm8650-soc-dashboard
-    \$SUDO chmod 755 /usr/local/bin/wifi-power-on /usr/local/bin/wm8650-beep /usr/local/bin/wifi-menu /usr/local/bin/soc /usr/local/bin/wm8650-soc-dashboard
+    \$SUDO chmod 755 /usr/local/bin/wifi-power-on /usr/local/bin/wm8650-beep /usr/local/bin/wifi-menu /usr/local/bin/soc /usr/local/bin/wm8650-backlight /usr/local/bin/wm8650-soc-dashboard
     \$SUDO mv /tmp/oui.tsv.gz /etc/wm8650-soc/oui.tsv.gz
     \$SUDO sh -c \"gzip -dc /etc/wm8650-soc/oui.tsv.gz > /etc/wm8650-soc/oui.tsv\"
 

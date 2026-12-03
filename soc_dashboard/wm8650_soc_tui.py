@@ -38,6 +38,7 @@ TTY_DEV = "/dev/tty3"
 ACTIVE_TTY_PATH = "/sys/class/tty/tty0/active"
 DASHBOARD_TTY = "tty3"
 KNOWN_HOSTS_FILE = "/etc/wm8650-soc/known_hosts.json"
+BACKLIGHT_CONFIG_FILE = "/etc/wm8650-soc/backlight.json"
 OUI_TSV_PATH = "/etc/wm8650-soc/oui.tsv"
 OUI_GZ_CANDIDATES = (
     "/etc/wm8650-soc/oui.tsv.gz",
@@ -462,6 +463,22 @@ class DashboardState:
         self.ac_online = False
         self.uptime_str = "---"
 
+        # LCD Backlight & Night Mode
+        self.brightness_pct = 100
+        self.manual_brightness = None
+        self.wake_until = 0.0
+        self.auto_night_active = False
+        self.backlight_cfg = {
+            "auto_night": True,
+            "night_start": "22:00",
+            "night_end": "06:00",
+            "day_brightness": 100,
+            "night_brightness": 10,
+            "wake_on_alert": True,
+            "wake_on_key": True,
+            "wake_seconds": 30,
+        }
+
         # LAN Hosts
         self.lan_hosts = {}  # mac -> {ip, mac, vendor, first_seen, last_seen, known}
         self.known_macs = set()
@@ -583,10 +600,163 @@ def add_security_event(level: str, source: str, message: str, tab_targets=(3,)):
 
     if level == "ALERT":
         trigger_beep("alert")
+        if STATE.backlight_cfg.get("wake_on_alert", True):
+            with STATE.lock:
+                STATE.wake_until = max(STATE.wake_until, time.time() + int(STATE.backlight_cfg.get("wake_seconds", 30)))
+            evaluate_backlight_policy()
     elif level == "WARN":
         trigger_beep("warn")
 
     REDRAW_EVENT.set()
+
+
+_BACKLIGHT_CFG_MTIME = 0.0
+_PWM_LOCK = threading.Lock()
+
+
+def load_backlight_config(force: bool = True):
+    global _BACKLIGHT_CFG_MTIME
+    try:
+        if not os.path.exists(BACKLIGHT_CONFIG_FILE):
+            os.makedirs(os.path.dirname(BACKLIGHT_CONFIG_FILE), exist_ok=True)
+            with STATE.lock:
+                cfg_copy = dict(STATE.backlight_cfg)
+            tmp_p = BACKLIGHT_CONFIG_FILE + ".tmp"
+            with open(tmp_p, "w", encoding="utf-8") as f:
+                json.dump(cfg_copy, f, indent=2)
+            os.replace(tmp_p, BACKLIGHT_CONFIG_FILE)
+            _BACKLIGHT_CFG_MTIME = os.path.getmtime(BACKLIGHT_CONFIG_FILE)
+            return
+
+        mtime = os.path.getmtime(BACKLIGHT_CONFIG_FILE)
+        if not force and mtime == _BACKLIGHT_CFG_MTIME:
+            return
+        with open(BACKLIGHT_CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        with STATE.lock:
+            for k in ("auto_night", "wake_on_alert", "wake_on_key"):
+                if k in data:
+                    STATE.backlight_cfg[k] = bool(data[k])
+            for k in ("night_start", "night_end"):
+                if k in data and re.match(r"^\d{2}:\d{2}$", str(data[k]).strip()):
+                    STATE.backlight_cfg[k] = str(data[k]).strip()
+            for k in ("day_brightness", "night_brightness"):
+                if k in data:
+                    STATE.backlight_cfg[k] = max(0, min(100, int(data[k])))
+            if "wake_seconds" in data:
+                STATE.backlight_cfg["wake_seconds"] = max(5, min(600, int(data["wake_seconds"])))
+        _BACKLIGHT_CFG_MTIME = mtime
+    except Exception:
+        pass
+
+
+def set_pwm_backlight(pct: int) -> bool:
+    """Set WM8650 PWM0 (0xD8220000) backlight duty cycle (0..100%)."""
+    pct = max(0, min(100, int(pct)))
+    with _PWM_LOCK:
+        fd = None
+        pmc = pwm = None
+        try:
+            fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+            pmc = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0xD8130000)
+            pwm = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=0xD8220000)
+
+            def r32(mm, off):
+                return struct.unpack("<I", mm[off : off + 4])[0]
+
+            def w32(mm, off, val):
+                mm[off : off + 4] = struct.pack("<I", val)
+
+            def busy_wait(bitmask):
+                t = 10000
+                while (r32(pwm, 0x40) & bitmask) and t > 0:
+                    t -= 1
+
+            # Ensure PWM0 clock (bit 17 in PMCEL 0x250) is enabled
+            pmcel = r32(pmc, 0x250)
+            if not (pmcel & (1 << 17)):
+                w32(pmc, 0x250, pmcel | (1 << 17))
+
+            period = r32(pwm, 0x08)
+            if period == 0 or period > 4095:
+                period = 49
+                busy_wait(0x04)
+                w32(pwm, 0x08, period)
+                busy_wait(0x04)
+
+            if pct >= 100:
+                dc = period * 2  # 98 (matches U-Boot wmt.display.pwm=0:25:50:99)
+                ctrl = 0x05
+            elif pct <= 0:
+                dc = 0
+                ctrl = 0x04  # Disable PWM output bit 0 while keeping AUTOLOAD
+            else:
+                dc = max(1, min(period, round(period * pct / 100.0)))
+                ctrl = 0x05
+
+            busy_wait(0x08)
+            w32(pwm, 0x0C, dc)
+            busy_wait(0x08)
+
+            if r32(pwm, 0x00) != ctrl:
+                busy_wait(0x01)
+                w32(pwm, 0x00, ctrl)
+                busy_wait(0x01)
+
+            with STATE.lock:
+                STATE.brightness_pct = pct
+            return True
+        except Exception:
+            return False
+        finally:
+            for m in (pwm, pmc):
+                if m is not None:
+                    try:
+                        m.close()
+                    except Exception:
+                        pass
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+
+
+def is_in_night_window(now_hhmm: str, start: str, end: str) -> bool:
+    if start == end:
+        return False
+    if start > end:
+        return now_hhmm >= start or now_hhmm < end
+    return start <= now_hhmm < end
+
+
+def evaluate_backlight_policy(force_apply: bool = False):
+    now_ts = time.time()
+    now_hhmm = datetime.datetime.now().strftime("%H:%M")
+    with STATE.lock:
+        cfg = dict(STATE.backlight_cfg)
+        in_night = bool(cfg.get("auto_night", True)) and is_in_night_window(
+            now_hhmm, cfg.get("night_start", "22:00"), cfg.get("night_end", "06:00")
+        )
+        if in_night != STATE.auto_night_active:
+            # Schedule boundary crossed: clear manual override so auto day/night takes effect
+            STATE.auto_night_active = in_night
+            STATE.manual_brightness = None
+
+        if STATE.manual_brightness is not None:
+            target = STATE.manual_brightness
+        elif in_night:
+            target = int(cfg.get("night_brightness", 10))
+        else:
+            target = int(cfg.get("day_brightness", 100))
+
+        if now_ts < STATE.wake_until and target < int(cfg.get("day_brightness", 100)):
+            target = int(cfg.get("day_brightness", 100))
+
+        current = STATE.brightness_pct
+
+    if force_apply or target != current:
+        set_pwm_backlight(target)
 
 
 def is_dashboard_vt_active() -> bool:
@@ -599,6 +769,7 @@ def is_dashboard_vt_active() -> bool:
 
 def switch_to_terminal():
     try:
+        set_pwm_backlight(int(STATE.backlight_cfg.get("day_brightness", 100)))
         subprocess.run(["chvt", "1"], check=False)
     except Exception:
         pass
@@ -882,6 +1053,9 @@ def monitor_ping_and_system_loop():
                                     STATE.ac_online = (parts[2] == "1")
             except Exception:
                 pass
+
+            load_backlight_config(force=False)
+            evaluate_backlight_policy()
 
             try:
                 with open("/proc/uptime", "r") as f:
@@ -1888,19 +2062,34 @@ def render_tui_screen() -> str:
         # Rows 28-30: Bottom Help / Action Bar
         # -------------------------------------------------------------------
         lines.append(f"{B_BLK}" + ("-" * TERM_WIDTH) + f"{RST}")
-        mute_badge = f"{B_RED}[WYCISZONY]{RST}" if muted else f"{B_GRN}[AKTYWNY]{RST}"
+        mute_badge = f"{B_RED}[WYCISZ]{RST}" if muted else f"{B_GRN}[WL]{RST}"
         help_actions = (
             f" {B_CYA}[1-5]{RST} Ekrany | "
-            f"{B_CYA}[A]{RST} Zatwierdz | "
-            f"{B_CYA}[S]{RST} Skanuj | "
+            f"{B_CYA}[A]{RST} Zatw. | "
+            f"{B_CYA}[S]{RST} Skan | "
             f"{B_CYA}[C]{RST} Wycisz | "
-            f"{B_CYA}[M]{RST} Dzwiek {mute_badge} | "
-            f"{B_CYA}[5/Q]{RST} Konsola"
+            f"{B_CYA}[M]{RST} Dzw.{mute_badge} | "
+            f"{B_CYA}[B/N]{RST} LCD {STATE.brightness_pct:3d}% | "
+            f"{B_CYA}[5/Q]{RST} Kons"
         )
         lines.append(help_actions)
 
-        sys_info = f" Cyber-Rama SOC & Domowy IDS | WonderMedia WM8650 | Debian 12 armel | tty3 fbcon (100x30)"
-        lines.append(f"{B_BLK}{sys_info}{RST}")
+        now_ts_r = time.time()
+        if now_ts_r < STATE.wake_until and (STATE.auto_night_active or STATE.manual_brightness is not None):
+            lcd_mode = "BUDZ."
+        elif STATE.manual_brightness is not None:
+            lcd_mode = "RECZNY"
+        elif STATE.auto_night_active:
+            lcd_mode = "NOC AUTO"
+        else:
+            lcd_mode = "DZIEN"
+        n_start = STATE.backlight_cfg.get("night_start", "22:00")
+        n_end = STATE.backlight_cfg.get("night_end", "06:00")
+        sys_info = (
+            f" Cyber-Rama SOC & IDS | WM8650 | tty3 (100x30) | "
+            f"LCD: {STATE.brightness_pct}% ({lcd_mode}, noc {n_start}-{n_end})"
+        )
+        lines.append(f"{B_BLK}{sys_info[:99]}{RST}")
 
     # Build final ANSI string: direct row addressing without any newlines
     # Prevents terminal from scrolling on row 30, which eliminates screen flickering and Tux ghosting
@@ -1914,7 +2103,63 @@ def render_tui_screen() -> str:
 # Input Reader Loop (/dev/tty3 + /dev/input/event*)
 # ---------------------------------------------------------------------------
 
+def _wake_screen_on_key_if_dimmed():
+    with STATE.lock:
+        cfg = STATE.backlight_cfg
+        is_dimmed = STATE.brightness_pct < int(cfg.get("day_brightness", 100))
+        wake_en = bool(cfg.get("wake_on_key", True))
+        if is_dimmed and wake_en:
+            STATE.wake_until = time.time() + int(cfg.get("wake_seconds", 30))
+        else:
+            return
+    evaluate_backlight_policy()
+
+
 def _handle_key(c: str):
+    if c in ("b", "B"):
+        presets = [100, 60, 25, 10, 0]
+        with STATE.lock:
+            cur = STATE.brightness_pct
+            nxt = next((p for p in presets if p < cur), 100)
+            STATE.manual_brightness = nxt
+            STATE.wake_until = 0.0
+        evaluate_backlight_policy(force_apply=True)
+        trigger_beep("click")
+        REDRAW_EVENT.set()
+        return
+    elif c in ("n", "N"):
+        with STATE.lock:
+            cfg = STATE.backlight_cfg
+            n_val = int(cfg.get("night_brightness", 10))
+            d_val = int(cfg.get("day_brightness", 100))
+            STATE.wake_until = 0.0
+            if STATE.brightness_pct <= n_val:
+                STATE.manual_brightness = d_val
+            else:
+                STATE.manual_brightness = n_val
+        evaluate_backlight_policy(force_apply=True)
+        trigger_beep("click")
+        REDRAW_EVENT.set()
+        return
+    elif c in ("+", "="):
+        with STATE.lock:
+            STATE.manual_brightness = min(100, STATE.brightness_pct + 20)
+            STATE.wake_until = 0.0
+        evaluate_backlight_policy(force_apply=True)
+        trigger_beep("click")
+        REDRAW_EVENT.set()
+        return
+    elif c == "-":
+        with STATE.lock:
+            STATE.manual_brightness = max(0, STATE.brightness_pct - 20)
+            STATE.wake_until = 0.0
+        evaluate_backlight_policy(force_apply=True)
+        trigger_beep("click")
+        REDRAW_EVENT.set()
+        return
+
+    _wake_screen_on_key_if_dimmed()
+
     if c in ("1", "2", "3", "4"):
         idx = int(c) - 1
         with STATE.lock:
@@ -2080,6 +2325,14 @@ def input_reader_loop():
                                     _handle_key("m")
                                 elif ev_code in (44, 24):  # Z or O
                                     _handle_key("z")
+                                elif ev_code == 48:  # B
+                                    _handle_key("b")
+                                elif ev_code == 49:  # N
+                                    _handle_key("n")
+                                elif ev_code in (13, 78):  # =/+ or KP+
+                                    _handle_key("+")
+                                elif ev_code in (12, 74):  # - or KP-
+                                    _handle_key("-")
                                 elif ev_code == 15:  # TAB
                                     _handle_key("\t")
                     except Exception:
@@ -2098,6 +2351,8 @@ def input_reader_loop():
 
 def main():
     load_known_hosts()
+    load_backlight_config(force=True)
+    evaluate_backlight_policy(force_apply=True)
     add_security_event("INFO", "SYSTEM", "Uruchomiono Cyber-Rama SOC & Domowy IDS (Tryb TUI, fbcon)", ())
 
     threading.Thread(target=monitor_ping_and_system_loop, daemon=True).start()
@@ -2121,6 +2376,7 @@ def main():
 
             vt_active = is_dashboard_vt_active()
             if vt_active and not prev_vt_active:
+                evaluate_backlight_policy(force_apply=True)
                 if tty_out_fd is not None:
                     try:
                         os.write(tty_out_fd, b"\033[H\033[2J\033[3J\033[?25l")

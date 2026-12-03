@@ -73,6 +73,7 @@ wm8650/
 │   ├── wm8650_wifi_on.c          # Program C włączający zasilanie Wi-Fi (GPIO bank 0 pin 6)
 │   ├── wm8650_beep.c             # Sygnalizator dźwięku VT1603 I2S i wibratora (GPIO 0 pin 2)
 │   ├── soc                       # Skrypt przełączający z powrotem na ekran SOC (chvt 3)
+│   ├── wm8650-backlight          # Sterownik PWM0 podświetlenia LCD i tryb nocny (0xD8220000)
 │   ├── wifi-menu                 # Interaktywny skaner i kreator połączeń Wi-Fi (whiptail)
 │   └── Makefile                  # Plik kompilacji narzędzi
 │

@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""
+wm8650-backlight - CLI tool to read or set LCD backlight brightness (0..100%)
+via WonderMedia WM8650 PWM0 controller (0xD8220000).
+"""
+import mmap
+import os
+import struct
+import sys
+
+PMC_BASE = 0xD8130000
+PWM_BASE = 0xD8220000
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.stderr.write("Uruchom jako root (sudo wm8650-backlight [0..100])\n")
+        sys.exit(1)
+
+    fd = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+    pmc = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=PMC_BASE)
+    pwm = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=PWM_BASE)
+
+    def r32(mm, off):
+        return struct.unpack("<I", mm[off : off + 4])[0]
+
+    def w32(mm, off, val):
+        mm[off : off + 4] = struct.pack("<I", val)
+
+    def wait_pwm(bitmask):
+        t = 10000
+        while (r32(pwm, 0x40) & bitmask) and t > 0:
+            t -= 1
+
+    try:
+        pmcel = r32(pmc, 0x250)
+        if not (pmcel & (1 << 17)):
+            w32(pmc, 0x250, pmcel | (1 << 17))
+
+        period = r32(pwm, 0x08) or 49
+        if len(sys.argv) < 2:
+            ctrl = r32(pwm, 0x00)
+            dc = r32(pwm, 0x0C)
+            pct = 0 if not (ctrl & 1) else min(100, round(dc * 100.0 / period))
+            print(f"LCD backlight: {pct}% (CTRL=0x{ctrl:X}, PERIOD={period}, DUTY={dc})")
+            return
+
+        pct = max(0, min(100, int(sys.argv[1])))
+        if pct >= 100:
+            dc = period * 2
+            ctrl = 0x05
+        elif pct <= 0:
+            dc = 0
+            ctrl = 0x04
+        else:
+            dc = max(1, min(period, round(period * pct / 100.0)))
+            ctrl = 0x05
+
+        wait_pwm(0x08)
+        w32(pwm, 0x0C, dc)
+        wait_pwm(0x08)
+        if r32(pwm, 0x00) != ctrl:
+            wait_pwm(0x01)
+            w32(pwm, 0x00, ctrl)
+            wait_pwm(0x01)
+        print(f"LCD backlight ustawiono na {pct}% (DUTY={dc}, CTRL=0x{ctrl:X})")
+    finally:
+        pwm.close()
+        pmc.close()
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    main()

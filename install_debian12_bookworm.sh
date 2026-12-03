@@ -228,6 +228,7 @@ if [ -f "$SCRIPT_DIR/tools/wm8650_touchd.c" ]; then
 fi
 [ -f "$SCRIPT_DIR/tools/wifi-menu" ] && cp "$SCRIPT_DIR/tools/wifi-menu" "$MNT_ROOT/usr/local/bin/wifi-menu"
 [ -f "$SCRIPT_DIR/tools/soc" ] && cp "$SCRIPT_DIR/tools/soc" "$MNT_ROOT/usr/local/bin/soc"
+[ -f "$SCRIPT_DIR/tools/wm8650-backlight" ] && cp "$SCRIPT_DIR/tools/wm8650-backlight" "$MNT_ROOT/usr/local/bin/wm8650-backlight"
 [ -f "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" ] && \
     cp "$SCRIPT_DIR/soc_dashboard/wm8650_soc_dashboard.py" "$MNT_ROOT/usr/local/bin/wm8650-soc-dashboard"
 if [ -f "$SCRIPT_DIR/soc_dashboard/oui.tsv.gz" ]; then
